@@ -5,7 +5,7 @@
 **An app that keeps Codex on the job.**
 
 A tiny macOS menu-bar companion for the **Codex** desktop app. It watches your
-5-hour / 1-week usage windows, detects conversations that were paused because
+available usage windows, detects conversations that were paused because
 you hit your usage limit, and **automatically resumes them with “继续” (or any
 command) the moment your usage is back** — so you never have to babysit the
 "upgrade / try again at HH:MM" wall again.
@@ -29,7 +29,7 @@ and says something like:
 > You've reached your usage limit. Upgrade your plan or top up to continue, or
 > try again at 13:18.
 
-Usage resets on a rolling **5-hour window**, and every paused conversation has
+Usage resets according to your plan's available windows, and every paused conversation has
 to be manually continued by switching to it and typing "继续". If you run
 several agents/projects at once, that's a lot of babysitting.
 
@@ -37,9 +37,9 @@ several agents/projects at once, that's a lot of babysitting.
 
 ## Features
 
-- **Menu-bar status** — live 5h / 1w usage bars, next-reset countdown, plan
+- **Menu-bar status** — live usage bars for windows reported by Codex, a reset countdown when known, plan
   type and credit balance at a glance.
-- **Auto-resume** — when the 5h window resets, CodexReset automatically sends
+- **Auto-resume** — when usage recovery is confirmed for the same plan and windows, CodexReset automatically sends
   "继续" to the conversations you've checked. Nothing is pre-selected: tick the
   paused conversations you care about (or hit "select all"), or add any other
   conversation from the full list.
@@ -47,7 +47,7 @@ several agents/projects at once, that's a lot of babysitting.
   (grouped by project, archived and sub-agent threads filtered out). Check any
   conversation, even one that isn't paused yet, to have it resumed too.
 - **Double-click to jump** — opens the conversation in Codex via its deep link.
-- **Usage history timeline** — each 5h window reset is recorded automatically,
+- **Usage history timeline** — observed 5h window resets are recorded automatically when that window is available,
   so you can see the exact time usage recovers every day.
 - **Detects pauses for you** — conversations stopped by
   `usageLimitExceeded` are found automatically, with their recovery time shown.
