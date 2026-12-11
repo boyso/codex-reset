@@ -41,8 +41,8 @@ final class MenuBarController: NSObject {
 
         // 数据变化时刷新标题
         model.$rateLimits
-            .combineLatest(model.$connectionMode)
-            .sink { [weak self] _, _ in
+            .combineLatest(model.$connectionMode, model.$quotaIsStale, model.$lastError)
+            .sink { [weak self] _, _, _, _ in
                 Task { @MainActor in self?.updateTitle() }
             }
             .store(in: &cancellables)
@@ -57,33 +57,36 @@ final class MenuBarController: NSObject {
     private func updateTitle() {
         guard let button = statusItem.button else { return }
 
-        // 用量窗口（5小时）决定状态栏饼图与百分比
         guard model.connectionMode != "connecting",
               model.connectionMode != "none",
-              let primary = model.rateLimits?.rateLimits.primary else {
+              !model.quotaIsStale,
+              let rl = model.rateLimits else {
             button.image = nil
             switch model.connectionMode {
             case "none":
                 button.title = "Codex ⚠️"
-            default:
+            case "connecting":
                 button.title = "Codex…"
+            default:
+                button.title = model.quotaIsStale || model.lastError != nil ? "Codex ⚠️" : "Codex…"
             }
             return
         }
 
-        let used = primary.usedPercent
-        if used >= 100 {
-            // 已到上限：红色满环 + 恢复倒计时
-            button.image = usageRingImage(percent: used)
+        let window = rl.exhaustedWindows.first ?? rl.rateLimits.windows.first
+        button.image = rl.availability == .exhausted && rl.exhaustedWindows.isEmpty
+            ? nil : window.map { usageRingImage(percent: $0.usedPercent) }
+        if rl.availability == .exhausted {
             if let countdown = model.countdownText() {
                 button.title = "⏳ \(countdown)"
             } else {
                 button.title = "⏳ " + L("已到上限", "limit reached")
             }
+        } else if let window {
+            let label = window.windowDurationMins == 300 ? "5h" : (window.windowDurationMins == 10080 ? "1w" : L("用量", "usage"))
+            button.title = "\(label) \(window.usedPercent)%"
         } else {
-            // 正常：用量进度环 + 百分比
-            button.image = usageRingImage(percent: used)
-            button.title = "\(used)%"
+            button.title = "Codex ?"
         }
     }
 

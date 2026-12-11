@@ -15,6 +15,7 @@ struct LogEntry {
 final class AppModel: ObservableObject {
     @Published var connectionMode: String = "connecting"
     @Published var rateLimits: AccountRateLimits?
+    @Published var quotaIsStale = false
     @Published var lastError: String?
     /// 所有因用量暂停的对话（最新在前）
     @Published var pausedThreads: [PausedThread] = []
@@ -51,9 +52,15 @@ final class AppModel: ObservableObject {
     private let reader: SQLiteReader
     private let engine: AutoContinueEngine
     private var client: AppServerClient?
+    private var snapshotClient: AppServerClient?
     private var timer: Timer?
-    /// 记录上一次是否处于「已到上限」状态，用于恢复检测
-    private var wasLimited = false
+    private var wakeObserver: NSObjectProtocol?
+    private var refreshGeneration = 0
+    private var quotaEpoch = 0
+    private var quotaReadInFlight = false
+    private var quotaRefreshPending = false
+    private var isUpgradingSocket = false
+    private var isReconnecting = false
 
     init(codexHome: String = AppModel.defaultCodexHome()) {
         self.codexHome = codexHome
@@ -92,6 +99,11 @@ final class AppModel: ObservableObject {
         // 暂停对话列表来自本地 sqlite，不依赖 app-server，立即加载
         refreshPausedThreads()
         refreshAllThreads()
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.refreshNow() }
+        }
         Task { await connectAndBegin() }
     }
 
@@ -111,6 +123,7 @@ final class AppModel: ObservableObject {
             client = desktop
             do {
                 try await desktop.initialize()
+                observeNotifications(from: desktop)
                 connectionMode = "desktop-control"
                 appendLog("已连接桌面 Codex app-server（remote-control）", "Connected to the desktop Codex app-server (remote-control)")
             } catch {
@@ -136,9 +149,13 @@ final class AppModel: ObservableObject {
         print("lastError=\(lastError ?? "nil")")
         if let rl = rateLimits {
             print("plan=\(rl.rateLimits.planType ?? "?")")
-            print("primary.usedPercent=\(rl.rateLimits.primary?.usedPercent ?? -1) resetsAt=\(rl.rateLimits.primary?.resetsAt ?? 0) windowMins=\(rl.rateLimits.primary?.windowDurationMins ?? 0)")
-            print("secondary.usedPercent=\(rl.rateLimits.secondary?.usedPercent ?? -1) resetsAt=\(rl.rateLimits.secondary?.resetsAt ?? 0) windowMins=\(rl.rateLimits.secondary?.windowDurationMins ?? 0)")
+            print("availability=\(rl.availability) stale=\(quotaIsStale)")
+            for (index, window) in rl.rateLimits.windows.enumerated() {
+                print("window[\(index)].usedPercent=\(window.usedPercent) resetsAt=\(window.resetsAt.map(String.init) ?? "unknown") windowMins=\(window.windowDurationMins.map(String.init) ?? "unknown")")
+            }
             print("reached=\(rl.rateLimits.rateLimitReachedType ?? "nil") credits=\(rl.rateLimits.credits?.balance ?? "nil")")
+        } else {
+            print("availability=unknown stale=false")
         }
         for entry in logLines { print("log: [\(entry.time)] \(entry.display)") }
         refreshPausedThreads()
@@ -164,12 +181,14 @@ final class AppModel: ObservableObject {
 
     /// 退出：清理自起的 app-server 子进程
     func quit() {
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         manager.stopOwnServer()
         NSApp.terminate(nil)
     }
 
     /// 收到终止信号时的清理（launchd 停止 / kill）
     func stopAndExit() {
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         manager.stopOwnServer()
         exit(0)
     }
@@ -194,6 +213,7 @@ final class AppModel: ObservableObject {
             client = own
             do {
                 try await own.initialize()
+                observeNotifications(from: own)
                 connectionMode = "own-server"
                 appendLog("已自起独立 app-server 实例", "Started a standalone app-server instance")
             } catch {
@@ -228,9 +248,7 @@ final class AppModel: ObservableObject {
         checkControlSocketUpgrade()
         warnRestartCodexIfNeeded()
         guard let client else { return }
-        Task {
-            await refreshRateLimits(client: client)
-        }
+        requestRateLimits(from: client)
     }
 
     /// 是否已提示过重启 Codex（避免每 30s 重复弹）
@@ -253,52 +271,131 @@ final class AppModel: ObservableObject {
 
     /// 检测到 remote_control socket 出现时，自动从独立实例切换到桌面 app-server
     private func checkControlSocketUpgrade() {
-        guard connectionMode != "desktop-control" else { return }
+        guard connectionMode != "desktop-control", !isUpgradingSocket, !isReconnecting else { return }
         guard manager.controlSocketExists(),
               let desktop = try? manager.connectToDesktopControl() else { return }
+        isUpgradingSocket = true
+        let source = client
         Task {
+            defer { isUpgradingSocket = false }
             do {
                 try await desktop.initialize()
+                guard client === source, connectionMode != "desktop-control" else {
+                    desktop.close()
+                    return
+                }
                 let old = client
                 client = desktop
+                observeNotifications(from: desktop)
+                refreshGeneration += 1
+                quotaEpoch += 1
+                quotaIsStale = rateLimits != nil
+                snapshotClient = nil
+                resetTracker.clear()
                 connectionMode = "desktop-control"
                 appendLog("检测到 Codex remote-control socket，已切换到桌面 app-server 通道",
                           "Detected the Codex remote-control socket; switched to the desktop app-server channel")
                 old?.close()
                 manager.stopOwnServer()
-                await refreshRateLimits(client: desktop)
+                requestRateLimits(from: desktop)
             } catch {
+                desktop.close()
                 appendLog("连接桌面 control socket 失败: \(error)", "Failed to connect to the desktop control socket: \(error)")
             }
         }
     }
 
-    private func refreshRateLimits(client: AppServerClient) async {
+    private func requestRateLimits(from client: AppServerClient) {
+        guard !quotaReadInFlight else {
+            quotaRefreshPending = true
+            return
+        }
+        quotaReadInFlight = true
+        refreshGeneration += 1
+        let generation = refreshGeneration
+        Task { await refreshRateLimits(client: client, generation: generation) }
+    }
+
+    private func finishQuotaRead() {
+        quotaReadInFlight = false
+        guard quotaRefreshPending else { return }
+        quotaRefreshPending = false
+        if let client { requestRateLimits(from: client) }
+    }
+
+    private func observeNotifications(from client: AppServerClient) {
+        client.onNotification = { [weak self, weak client] method, _ in
+            guard method == "account/updated" || method == "account/rateLimits/updated" else { return }
+            Task { @MainActor in
+                guard let self, let client, self.client === client else { return }
+                if method == "account/updated" {
+                    self.refreshGeneration += 1
+                    self.quotaEpoch += 1
+                    self.rateLimits = nil
+                    self.snapshotClient = nil
+                    self.quotaIsStale = false
+                    self.lastError = nil
+                    self.resetTracker.clear()
+                }
+                self.requestRateLimits(from: client)
+            }
+        }
+    }
+
+    private func refreshRateLimits(client: AppServerClient, generation: Int) async {
+        defer { finishQuotaRead() }
         do {
-            let rl = try await client.requestDecoded("account/rateLimits/read", as: AccountRateLimits.self)
+            let rl = try await client.requestDecoded("account/rateLimits/read", as: AccountRateLimits.self, timeoutSeconds: 20)
+            guard self.client === client, refreshGeneration == generation else { return }
+            let previous = snapshotClient === client ? rateLimits : nil
+            if let previous, !rl.hasSameCapabilities(as: previous) {
+                quotaEpoch += 1
+                resetTracker.clear()
+            }
             rateLimits = rl
+            snapshotClient = client
+            quotaIsStale = false
             lastError = nil
-            checkRecovery(rl)
+            checkRecovery(rl, after: previous)
             trackWindowReset(rl)
         } catch {
+            guard self.client === client, refreshGeneration == generation else { return }
+            quotaIsStale = rateLimits != nil
             lastError = "读取用量失败: \(error)"
             appendLog("读取用量失败: \(error)", "Failed to read usage: \(error)")
+            if connectionMode == "desktop-control" &&
+                (error is WebSocketClient.Error || error is AppServerRequestTimeout) {
+                scheduleReconnect()
+            }
+        }
+    }
+
+    private func scheduleReconnect() {
+        guard !isReconnecting else { return }
+        isReconnecting = true
+        quotaEpoch += 1
+        refreshGeneration += 1
+        client?.close()
+        client = nil
+        snapshotClient = nil
+        resetTracker.clear()
+        connectionMode = "connecting"
+        Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            await connectAndBegin()
+            isReconnecting = false
         }
     }
 
     // MARK: - 用量历史（5h 窗口时间线）
 
-    /// 上次观测到的 primary 窗口重置时间（Unix 秒）
-    private var lastResetsAt: Int?
+    private var resetTracker = FiveHourResetTracker()
 
     /// 检测 5 小时窗口重置：resetsAt 变化即记录一个新窗口点
     private func trackWindowReset(_ rl: AccountRateLimits) {
-        guard let primary = rl.rateLimits.primary, let resetsAt = primary.resetsAt else { return }
-        guard lastResetsAt != resetsAt else { return }
-        // 5 小时窗口起点 = 下次重置时间 - 5h
-        let windowStart = resetsAt - 5 * 3600
-        appendResetEvent(windowStart: windowStart, nextResetAt: resetsAt, usedPercent: Double(primary.usedPercent))
-        lastResetsAt = resetsAt
+        if let event = resetTracker.observe(rl, now: Int(Date().timeIntervalSince1970)) {
+            appendResetEvent(windowStart: event.start, nextResetAt: event.next, usedPercent: event.used)
+        }
     }
 
     /// 追加一个窗口点并持久化（保留最近 200 条）
@@ -357,25 +454,17 @@ final class AppModel: ObservableObject {
     }
 
     /// 用量恢复检测 + 自动继续
-    private func checkRecovery(_ rl: AccountRateLimits) {
-        let now = Int(Date().timeIntervalSince1970)
-        let primary = rl.rateLimits.primary
-        let isLimited = (rl.rateLimits.rateLimitReachedType != nil &&
-                         rl.rateLimits.rateLimitReachedType != "none") ||
-                        (primary?.usedPercent ?? 0) >= 100
-        let recovered = wasLimited && !isLimited
-
-        if recovered {
-            appendLog("检测到用量恢复！usedPercent=\(primary?.usedPercent ?? -1)%", "Usage recovered! usedPercent=\(primary?.usedPercent ?? -1)%")
+    private func checkRecovery(_ rl: AccountRateLimits, after previous: AccountRateLimits?) {
+        if let previous, rl.confirmsRecovery(after: previous) {
+            appendLog("检测到用量恢复！", "Usage recovered!")
             notify(title: "Codex 用量已恢复", body: "正在自动继续上次暂停的对话…")
-            Task { await autoContinueIfNeeded() }
+            let epoch = quotaEpoch
+            Task { await autoContinueIfNeeded(expectedEpoch: epoch) }
         }
-        wasLimited = isLimited
-        _ = now
     }
 
     /// 到点自动继续：对所有勾选的对话（暂停 + 全部）逐个发送「继续」
-    func autoContinueIfNeeded() async {
+    private func autoContinueIfNeeded(expectedEpoch: Int) async {
         guard autoContinue else { return }
         refreshPausedThreads()
         let targets = selectedTargets()
@@ -383,14 +472,13 @@ final class AppModel: ObservableObject {
             appendLog("没有勾选的对话，跳过自动继续", "No chats selected; skipping auto-continue")
             return
         }
-        let primary = rateLimits?.rateLimits.primary
-        let isRecovered = (primary?.usedPercent ?? 0) < 100 ||
-                          (primary?.resetsAt ?? Int.max) <= Int(Date().timeIntervalSince1970)
-        guard isRecovered else {
-            appendLog("用量尚未恢复（\(primary?.usedPercent ?? -1)%），等待中…", "Usage not recovered yet (\(primary?.usedPercent ?? -1)%), waiting…")
+        guard !quotaIsStale, rateLimits?.availability == .available, quotaEpoch == expectedEpoch else {
+            appendLog("用量尚未确认恢复，等待中…", "Usage recovery is not confirmed; waiting…")
             return
         }
         for paused in targets {
+            guard autoContinue, !quotaIsStale, rateLimits?.availability == .available,
+                  quotaEpoch == expectedEpoch else { return }
             if engine.alreadyHandled(paused.threadId) {
                 appendLog("已处理过「\(paused.title)」，跳过", "Already handled \"\(paused.title)\"; skipping")
                 continue
@@ -512,14 +600,23 @@ final class AppModel: ObservableObject {
 
     /// 格式化恢复倒计时
     func countdownText() -> String? {
-        guard let primary = rateLimits?.rateLimits.primary,
-              let resetsAt = primary.resetsAt else { return nil }
         let now = Date().timeIntervalSince1970
+        guard !quotaIsStale, let rl = rateLimits, rl.availability == .exhausted,
+              !rl.exhaustedWindows.isEmpty,
+              rl.rateLimits.rateLimitReachedType == nil || rl.rateLimits.rateLimitReachedType == "none",
+              rl.rateLimits.spendControlReached != true else { return nil }
+        let resets = rl.exhaustedWindows.compactMap(\.resetsAt)
+        guard resets.count == rl.exhaustedWindows.count,
+              resets.allSatisfy({ Double($0) > now }),
+              let resetsAt = resets.max() else { return nil }
         let remain = Double(resetsAt) - now
-        if remain <= 0 { return L("已恢复", "recovered") }
+        if remain <= 0 { return nil }
         let totalMinutes = Int(remain) / 60
         let hours = totalMinutes / 60
         let minutes = totalMinutes % 60
+        if hours >= 24 {
+            return L("\(hours / 24)天\(hours % 24)小时", "\(hours / 24)d \(hours % 24)h")
+        }
         if hours > 0 { return L("\(hours)小时\(minutes)分", "\(hours)h \(minutes)m") }
         return L("\(minutes)分钟", "\(minutes)m")
     }

@@ -111,7 +111,9 @@ struct ContentView: View {
                                     HStack(spacing: 6) {
                                         Text(L("\(timeText(evt.windowStart)) 窗口开始", "\(timeText(evt.windowStart)) window start"))
                                             .font(.subheadline)
-                                        if idx == 0 {
+                                        if idx == 0 && !model.quotaIsStale && model.rateLimits?.rateLimits.windows.contains(where: {
+                                            $0.windowDurationMins == 300 && $0.resetsAt == Int(evt.nextResetAt.timeIntervalSince1970)
+                                        }) == true {
                                             Text(L("当前", "Now"))
                                                 .font(.caption2)
                                                 .foregroundStyle(.blue)
@@ -174,7 +176,8 @@ struct ContentView: View {
                 .frame(width: 8, height: 8)
             Text(statusText)
                 .font(.headline)
-                .lineLimit(1)
+                .lineLimit(2)
+                .minimumScaleFactor(0.85)
             Spacer()
             // 右上角：设置（打开独立设置窗口）
             Button {
@@ -190,22 +193,24 @@ struct ContentView: View {
     }
 
     private var statusColor: Color {
-        guard let primary = model.rateLimits?.rateLimits.primary else { return .gray }
-        return primary.usedPercent >= 100 ? .red : (primary.usedPercent >= 80 ? .orange : .green)
+        guard !model.quotaIsStale, let rl = model.rateLimits else { return .gray }
+        if rl.availability == .exhausted { return .red }
+        guard let highest = rl.rateLimits.windows.map(\.usedPercent).max() else { return .gray }
+        return highest >= 80 ? .orange : .green
     }
 
     private var statusText: String {
+        if model.quotaIsStale { return L("用量数据已过期", "Usage data is stale") }
         guard let rl = model.rateLimits else {
-            return model.lastError ?? L("连接中…", "Connecting…")
+            return model.lastError == nil ? L("连接中…", "Connecting…") : L("用量数据不可用", "Usage data unavailable")
         }
-        let used = rl.rateLimits.primary?.usedPercent ?? 0
-        if used >= 100 {
+        if rl.availability == .exhausted {
             if let cd = model.countdownText() {
-                return L("已到用量上限 · \(cd)后恢复", "Usage limit reached · resets in \(cd)")
+                return L("已到用量上限 · 预计 \(cd) 后重置", "Usage limit reached · resets in \(cd)")
             }
             return L("已到用量上限", "Usage limit reached")
         }
-        return L("用量正常", "Usage OK")
+        return rl.availability == .available ? L("用量正常", "Usage OK") : L("用量状态不可用", "Usage status unavailable")
     }
 
     // MARK: - 用量（固定显示在顶部）
@@ -213,8 +218,17 @@ struct ContentView: View {
     private var usageSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let rl = model.rateLimits {
-                windowBar(title: L("5小时用量", "5h usage"), window: rl.rateLimits.primary, color: .orange)
-                windowBar(title: L("1周用量", "1 week"), window: rl.rateLimits.secondary, color: .blue)
+                ForEach(Array(rl.rateLimits.windows.enumerated()), id: \.offset) { _, window in
+                    windowBar(title: windowTitle(window), window: window, color: window.windowDurationMins == 10080 ? .blue : .orange)
+                }
+                if rl.rateLimits.windows.isEmpty {
+                    Text(L("暂无可用的用量窗口数据", "No usage window data available"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if model.quotaIsStale {
+                    Text(L("上次读取的数据；正在重试", "Last known data; retrying"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 HStack {
                     Text(L("计划：", "Plan: ") + (rl.rateLimits.planType ?? "?"))
                     Spacer()
@@ -226,19 +240,31 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
             } else {
                 HStack {
-                    ProgressView().controlSize(.small)
-                    Text(L("读取用量中…", "Reading usage…")).font(.caption).foregroundStyle(.secondary)
+                    if model.lastError == nil { ProgressView().controlSize(.small) }
+                    Text(model.lastError == nil ? L("读取用量中…", "Reading usage…") : L("暂时无法读取用量", "Usage data unavailable"))
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
     }
 
-    private func windowBar(title: String, window: RateLimitWindow?, color: Color) -> some View {
-        let percent = window?.usedPercent ?? 0
+    private func windowTitle(_ window: RateLimitWindow) -> String {
+        switch window.windowDurationMins {
+        case 300: return L("5小时用量", "5h usage")
+        case 10080: return L("1周用量", "1 week")
+        case .some(let minutes): return L("\(minutes)分钟", "\(minutes)m")
+        case nil: return L("用量窗口", "Usage window")
+        }
+    }
+
+    private func windowBar(title: String, window: RateLimitWindow, color: Color) -> some View {
+        let percent = window.usedPercent
         return HStack(spacing: 8) {
             Text(title)
                 .font(.caption)
-                .frame(width: 64, alignment: .leading)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .frame(width: 80, alignment: .leading)
             ProgressView(value: Double(percent), total: 100)
                 .tint(percent >= 100 ? .red : color)
             Text("\(percent)%")
@@ -252,8 +278,8 @@ struct ContentView: View {
         }
     }
 
-    private func resetText(_ window: RateLimitWindow?) -> String {
-        guard let resetsAt = window?.resetsAt else { return "--" }
+    private func resetText(_ window: RateLimitWindow) -> String {
+        guard let resetsAt = window.resetsAt, resetsAt > Int(Date().timeIntervalSince1970) else { return "--" }
         let date = Date(timeIntervalSince1970: Double(resetsAt))
         let f = DateFormatter()
         f.dateFormat = "MM-dd HH:mm"
