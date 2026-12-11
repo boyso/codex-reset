@@ -1,5 +1,7 @@
 import Foundation
 
+struct AppServerRequestTimeout: Swift.Error {}
+
 /// app-server JSON-RPC 错误
 struct JSONRPCError: Swift.Error, CustomStringConvertible {
     let code: Int
@@ -49,12 +51,8 @@ final class AppServerClient {
     }
 
     /// 发送请求并等待响应
-    func request(_ method: String, params: [String: Any]? = nil) async throws -> [String: Any] {
-        let id: Int
-        lock.lock()
-        id = nextId
-        nextId += 1
-        lock.unlock()
+    func request(_ method: String, params: [String: Any]? = nil, timeoutSeconds: UInt64? = nil) async throws -> [String: Any] {
+        let id = nextRequestId()
 
         var body: [String: Any] = ["method": method, "id": id]
         if let params { body["params"] = params }
@@ -66,6 +64,12 @@ final class AppServerClient {
             do {
                 let text = try Self.jsonText(body)
                 try ws.sendText(text)
+                if let timeoutSeconds {
+                    Task.detached { [weak self] in
+                        try? await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
+                        self?.timeoutRequest(id)
+                    }
+                }
                 #if DEBUG
                 FileHandle.standardError.write("[RPC-SENT] \(method) id=\(id)\n".data(using: .utf8)!)
                 #endif
@@ -79,8 +83,8 @@ final class AppServerClient {
     }
 
     /// 发送请求并解码为指定模型
-    func requestDecoded<T: Decodable>(_ method: String, params: [String: Any]? = nil, as type: T.Type) async throws -> T {
-        let dict = try await request(method, params: params)
+    func requestDecoded<T: Decodable>(_ method: String, params: [String: Any]? = nil, as type: T.Type, timeoutSeconds: UInt64? = nil) async throws -> T {
+        let dict = try await request(method, params: params, timeoutSeconds: timeoutSeconds)
         let data = try JSONSerialization.data(withJSONObject: dict)
         return try JSONDecoder().decode(type, from: data)
     }
@@ -100,6 +104,21 @@ final class AppServerClient {
             throw JSONRPCError(code: -1, message: "JSON 编码失败", data: nil)
         }
         return text
+    }
+
+    private func timeoutRequest(_ id: Int) {
+        lock.lock()
+        let cont = pending.removeValue(forKey: id)
+        lock.unlock()
+        cont?.resume(throwing: AppServerRequestTimeout())
+    }
+
+    private func nextRequestId() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let id = nextId
+        nextId += 1
+        return id
     }
 
     private func handle(_ text: String) {

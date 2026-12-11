@@ -1,6 +1,6 @@
 import Foundation
 
-/// 用量窗口（primary=5小时，secondary=1周）
+/// One window in a full account/rateLimits/read snapshot.
 struct RateLimitWindow: Decodable {
     /// 已用百分比 0-100
     let usedPercent: Int
@@ -8,6 +8,21 @@ struct RateLimitWindow: Decodable {
     let resetsAt: Int?
     /// 窗口时长（分钟）：300=5小时, 10080=1周
     let windowDurationMins: Int?
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        usedPercent = try values.decode(Int.self, forKey: .usedPercent)
+        guard (0...100).contains(usedPercent) else {
+            throw DecodingError.dataCorruptedError(forKey: .usedPercent, in: values, debugDescription: "Usage percentage must be 0...100")
+        }
+        resetsAt = try values.decodeIfPresent(Int.self, forKey: .resetsAt)
+        windowDurationMins = try values.decodeIfPresent(Int.self, forKey: .windowDurationMins)
+        if let duration = windowDurationMins, duration <= 0 {
+            throw DecodingError.dataCorruptedError(forKey: .windowDurationMins, in: values, debugDescription: "Window duration must be positive")
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey { case usedPercent, resetsAt, windowDurationMins }
 }
 
 /// 点数余额
@@ -28,12 +43,61 @@ struct RateLimitSnapshot: Decodable {
     /// rate_limit_reached / workspace_owner_usage_limit_reached 等
     let rateLimitReachedType: String?
     let spendControlReached: Bool?
+
+    /// Slot names are protocol details; duration determines the UI label.
+    var windows: [RateLimitWindow] { [primary, secondary].compactMap { $0 } }
 }
 
 /// account/rateLimits/read 响应
 struct AccountRateLimits: Decodable {
     let rateLimits: RateLimitSnapshot
     let rateLimitsByLimitId: [String: RateLimitSnapshot]?
+
+    enum Availability {
+        case available, exhausted, unknown
+    }
+
+    var availability: Availability {
+        let snapshot = rateLimits
+        if snapshot.spendControlReached == true ||
+            (snapshot.rateLimitReachedType != nil && snapshot.rateLimitReachedType != "none") ||
+            snapshot.windows.contains(where: { $0.usedPercent == 100 }) {
+            return .exhausted
+        }
+        return snapshot.windows.isEmpty ? .unknown : .available
+    }
+
+    var exhaustedWindows: [RateLimitWindow] {
+        rateLimits.windows.filter { $0.usedPercent == 100 }
+    }
+
+    func hasSameCapabilities(as other: AccountRateLimits) -> Bool {
+        rateLimits.planType == other.rateLimits.planType &&
+        rateLimits.limitId == other.rateLimits.limitId &&
+        rateLimits.windows.map(\.windowDurationMins) == other.rateLimits.windows.map(\.windowDurationMins)
+    }
+
+    func confirmsRecovery(after previous: AccountRateLimits) -> Bool {
+        hasSameCapabilities(as: previous) && previous.availability == .exhausted && availability == .available
+    }
+}
+
+/// Tracks confirmed changes to the five-hour window without changing persisted history.
+struct FiveHourResetTracker {
+    private var previousReset: Int?
+
+    mutating func clear() { previousReset = nil }
+
+    mutating func observe(_ snapshot: AccountRateLimits, now: Int) -> (start: Int, next: Int, used: Double)? {
+        guard let window = snapshot.rateLimits.windows.first(where: { $0.windowDurationMins == 300 }),
+              let reset = window.resetsAt, reset > 0 else {
+            previousReset = nil
+            return nil
+        }
+        defer { previousReset = reset }
+        guard let old = previousReset, old <= now, reset > now, reset > old else { return nil }
+        return (reset - 300 * 60, reset, Double(window.usedPercent))
+    }
 }
 
 // MARK: - 线程相关
