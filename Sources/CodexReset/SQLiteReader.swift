@@ -13,6 +13,7 @@ struct PausedThread {
     let recoveryHint: String?
     /// 该失败轮次时间（Unix 秒）
     let failedAt: Int
+    var failedTurnId: String? = nil
 }
 
 final class SQLiteReader {
@@ -25,41 +26,53 @@ final class SQLiteReader {
     private var threadHistoryPath: String { codexHome + "/thread_history_1.sqlite" }
     private var stateDbPath: String { codexHome + "/state_5.sqlite" }
 
-    /// 找出所有因用量上限(usageLimitExceeded)失败暂停的线程（每线程取最新一次失败）。
-    /// thread_turns 中 turn_id 为 ULID，按 turn_id 倒序即按时间倒序。
-    func usageLimitedThreads(limit: Int = 20) -> [PausedThread] {
-        guard let rows = queryRows(
-            path: threadHistoryPath,
-            sql: """
-            SELECT t.thread_id, t.error_json, t.started_at
+    /// Only the latest rollout turn may establish an unresolved interruption.
+    /// Turn identifiers are opaque; rollout order, not lexical UUID order, is authoritative.
+    func usageLimitedThreads(limit: Int = 1000) -> [PausedThread] {
+        guard let rows = queryRows(path: threadHistoryPath, sql: """
+            SELECT t.thread_id, t.turn_id, t.error_json, t.started_at
             FROM thread_turns t
-            JOIN (
-                SELECT thread_id, MAX(turn_id) AS max_turn
-                FROM thread_turns
-                WHERE status = 'failed' AND error_json LIKE '%usageLimitExceeded%'
-                GROUP BY thread_id
-            ) m ON t.thread_id = m.thread_id AND t.turn_id = m.max_turn
-            ORDER BY t.turn_id DESC
-            LIMIT ?
-            """,
-            args: [limit]
-        ) else { return [] }
+            WHERE t.rollout_ordinal = (
+                SELECT MAX(latest.rollout_ordinal) FROM thread_turns latest WHERE latest.thread_id = t.thread_id
+            ) AND t.status = 'failed'
+            ORDER BY t.started_at DESC LIMIT ?
+            """, args: [limit]) else { return [] }
+        return rows.compactMap { pausedThread(from: $0) }
+    }
 
-        var result: [PausedThread] = []
-        for row in rows {
-            let threadId = row[0] as? String ?? ""
-            let errorJson = row[1] as? String ?? ""
-            let failedAt = row[2] as? Int ?? 0
-            guard !threadId.isEmpty else { continue }
-            // 过滤子代理线程（主对话派生的 subagent，非用户独立对话，无需单独继续）
-            if isSubagentThread(threadId: threadId) { continue }
-            let title = displayTitle(threadId: threadId, stateTitle: threadTitle(threadId: threadId))
-            let cwd = threadCwd(threadId: threadId) ?? ""
-            let hint = Self.extractRecoveryHint(from: errorJson)
-            result.append(PausedThread(threadId: threadId, title: title, cwd: cwd,
-                                       recoveryHint: hint, failedAt: failedAt))
-        }
-        return result
+    private func pausedThread(from row: [Any?]) -> PausedThread? {
+        guard let id = row[0] as? String, let turn = row[1] as? String,
+              let error = row[2] as? String,
+              let data = error.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              json["codexErrorInfo"] as? String == "usageLimitExceeded",
+              let state = queryRow(path: stateDbPath, sql: "SELECT title, cwd, source, archived FROM threads WHERE id = ?", args: [id]),
+              state[3] as? Int == 0, let source = state[2] as? String,
+              !source.contains("subagent") else { return nil }
+        return PausedThread(threadId: id, title: displayTitle(threadId: id, stateTitle: state[0] as? String),
+                            cwd: state[1] as? String ?? "", recoveryHint: Self.extractRecoveryHint(from: error),
+                            failedAt: row[3] as? Int ?? 0, failedTurnId: turn)
+    }
+
+    /// Missing ownership/schema information is not permission to resume.
+    func recoveryCandidate(threadId: String, accountId: String, userId: String, context: String, manual: Bool = false) -> RecoveryCandidate? {
+        guard let state = queryRow(path: stateDbPath, sql: """
+            SELECT cwd, archived, source, model_provider, creator_account_id, attached_thread_parent_id, creator_user_id
+            FROM threads WHERE id = ?
+            """, args: [threadId]),
+              let cwd = state[0] as? String, !cwd.isEmpty, state[1] as? Int == 0,
+              let source = state[2] as? String, !source.contains("subagent"),
+              state[3] as? String == "openai", state[4] as? String == accountId, state[5] == nil, state[6] as? String == userId,
+              let turn = queryRow(path: threadHistoryPath, sql: """
+                SELECT turn_id, status, error_json FROM thread_turns WHERE thread_id = ?
+                ORDER BY rollout_ordinal DESC LIMIT 1
+                """, args: [threadId]), let turnId = turn[0] as? String,
+              let status = turn[1] as? String else { return nil }
+        let error = (turn[2] as? String)?.data(using: .utf8)
+        let json = error.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let interrupted = status == "failed" && json?["codexErrorInfo"] as? String == "usageLimitExceeded"
+        guard interrupted || (manual && ["completed", "failed", "interrupted"].contains(status)) else { return nil }
+        return RecoveryCandidate(episode: RecoveryEpisode(context: context, threadId: threadId, failedTurnId: turnId), cwd: cwd)
     }
 
     /// 列出所有对话（含未暂停的），按项目分组用；过滤归档与子代理线程，最新在前
@@ -238,8 +251,8 @@ final class SQLiteReader {
 
     private func open(_ path: String) -> OpaquePointer? {
         var db: OpaquePointer?
-        // 用 READWRITE 而非 READONLY：WAL 模式数据库在并发写时 readonly 打开可能失败
-        let rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, nil)
+        // Codex metadata is always opened read-only, including WAL databases.
+        let rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil)
         guard rc == SQLITE_OK else {
             let msg = (db.flatMap { sqlite3_errmsg($0) }).flatMap { String(cString: $0) } ?? "rc=\(rc)"
             #if DEBUG

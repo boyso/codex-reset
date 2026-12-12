@@ -25,6 +25,7 @@ if let idx = CommandLine.arguments.firstIndex(of: "--continue"), idx + 1 < Comma
     let threadId = CommandLine.arguments[idx + 1]
     Task { @MainActor in
         let model = AppModel()
+        globalModel = model
         await model.runHeadlessContinue(threadId: threadId)
         exit(0)
     }
@@ -35,6 +36,7 @@ if let idx = CommandLine.arguments.firstIndex(of: "--continue"), idx + 1 < Comma
 if CommandLine.arguments.contains("--query") {
     Task { @MainActor in
         let model = AppModel()
+        globalModel = model
         await model.runHeadlessQuery()
         exit(0)
     }
