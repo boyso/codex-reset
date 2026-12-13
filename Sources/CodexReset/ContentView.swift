@@ -136,9 +136,7 @@ struct ContentView: View {
     }
 
     private func timeText(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm"
-        return f.string(from: date)
+        TimePresentation().dateAndTime(date)
     }
 
     /// 底部：辅助功能状态（左）+ 退出（右）
@@ -274,16 +272,15 @@ struct ContentView: View {
             Text(resetText(window))
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .frame(width: 92, alignment: .trailing)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(width: 138, alignment: .trailing)
+                .help(L("系统时区：", "System time zone: ") + TimePresentation().timeZoneLabel)
         }
     }
 
     private func resetText(_ window: RateLimitWindow) -> String {
-        guard let resetsAt = window.resetsAt, resetsAt > Int(Date().timeIntervalSince1970) else { return "--" }
-        let date = Date(timeIntervalSince1970: Double(resetsAt))
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm"
-        return f.string(from: date)
+        TimePresentation().futureReset(window.resetsAt) ?? "--"
     }
 
     // MARK: - 暂停对话（按项目分组）
@@ -335,7 +332,7 @@ struct ContentView: View {
                         .frame(width: 88, alignment: .leading)
                     Text(L("对话", "Chat"))
                     Spacer()
-                    Text(L("恢复时间", "Recovery"))
+                    Text(L("失败时提示", "Hint at failure"))
                         .frame(width: 74, alignment: .trailing)
                 }
                 .font(.caption2)
@@ -442,12 +439,21 @@ struct ContentView: View {
                 Text(paused.title)
                     .font(.subheadline)
                     .lineLimit(1)
+                    .help(L("双击在 Codex 中打开该对话", "Double-click to open in Codex"))
                 Spacer(minLength: 4)
                 if showRecovery, let hint = paused.recoveryHint {
-                    Text(cleanHint(hint))
-                        .font(.caption)
-                        .fontWeight(.semibold)
-                        .foregroundStyle(highlightOrange)
+                    if let instant = TimePresentation().absoluteRecoveryHint(hint, failedAt: CodexTimestamp.seconds(paused.failedAt)) {
+                        Text(TimePresentation().dateAndTime(instant))
+                            .font(.caption)
+                            .foregroundStyle(highlightOrange)
+                            .help(L("系统时区：", "System time zone: ") + TimePresentation().timeZoneLabel)
+                    } else {
+                        Text(cleanHint(hint))
+                            .font(.caption)
+                            .fontWeight(.semibold)
+                            .foregroundStyle(highlightOrange)
+                            .help(L("失败时 Codex 的恢复提示：", "Codex recovery hint at failure: ") + hint)
+                    }
                 }
             }
             .contentShape(Rectangle())
@@ -455,12 +461,10 @@ struct ContentView: View {
             .onTapGesture(count: 2) {
                 model.openInCodex(threadId: paused.threadId)
             }
-            .help(L("双击在 Codex 中打开该对话", "Double-click to open in Codex"))
         }
         .toggleStyle(.checkbox)
     }
 
-    /// 去掉恢复提示末尾的句点，如 "7:27 PM." -> "7:27 PM"
     private func cleanHint(_ hint: String) -> String {
         hint.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
     }
@@ -600,7 +604,7 @@ struct ContentView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 3) {
                         ForEach(Array(model.logLines.enumerated().reversed()), id: \.offset) { _, entry in
-                            Text("[\(entry.time)] \(entry.display)")
+                            Text("[\(TimePresentation().logTime(entry.time))] \(entry.display)")
                                 .font(.system(size: 10))
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)

@@ -46,6 +46,11 @@ final class MenuBarController: NSObject {
                 Task { @MainActor in self?.updateTitle() }
             }
             .store(in: &cancellables)
+        model.$presentationRevision
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.updateTitle() }
+            }
+            .store(in: &cancellables)
 
         // 每秒刷新倒计时
         titleTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
