@@ -4,11 +4,20 @@ import CryptoKit
 
 /// 一条日志：同时保存中英文，展示时按当前语言渲染（切换语言后旧日志也会跟随切换）
 struct LogEntry {
-    let time: String
+    let time: Date
     let zh: String
     let en: String
+    var resetWindow: UsageResetEvent? = nil
     /// 按当前语言取展示文案
-    var display: String { L(zh, en) }
+    var display: String { display(using: TimePresentation()) }
+
+    func display(using dates: TimePresentation) -> String {
+        guard let resetWindow else { return L(zh, en) }
+        let start = dates.dateAndTime(resetWindow.windowStart)
+        let next = dates.dateAndTime(resetWindow.nextResetAt)
+        return L("记录用量窗口：\(start) 开始，下次重置 \(next)（用量 \(Int(resetWindow.usedPercent))%）",
+                 "Recorded usage window: start \(start), next reset \(next) (usage \(Int(resetWindow.usedPercent))%)")
+    }
 }
 
 /// 全局应用状态与编排：连接 app-server → 轮询用量 → 定位暂停线程 → 到点自动继续
@@ -58,9 +67,11 @@ final class AppModel: ObservableObject {
     @Published var accessibilityAuthorized: Bool = false
     /// 5 小时窗口时间线（每次用量重置记录一个点）
     @Published var resetHistory: [UsageResetEvent] = []
+    @Published private(set) var presentationRevision = 0
 
     private let recoveryJournalURL: URL?
     private let preferences: UserDefaults
+    private let presentationCenter: NotificationCenter
     private var selectionKey: String { "selectedThreadIds." + Self.contextHash(codexHome) }
     private lazy var recovery: RecoveryCoordinator = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -84,6 +95,8 @@ final class AppModel: ObservableObject {
     private var timer: Timer?
     private var quotaDeadlineTimer: Timer?
     private var wakeObserver: NSObjectProtocol?
+    private var timeZoneObserver: NSObjectProtocol?
+    private var localeObserver: NSObjectProtocol?
     private var refreshGeneration = 0
     private var quotaEpoch = 0
     private var quotaReadInFlight = false
@@ -94,9 +107,11 @@ final class AppModel: ObservableObject {
     private var reconnectAttempts = 0
     private var started = false
 
-    init(codexHome: String = AppModel.defaultCodexHome(), preferences: UserDefaults = .standard, recoveryJournalURL: URL? = nil) {
+    init(codexHome: String = AppModel.defaultCodexHome(), preferences: UserDefaults = .standard,
+         recoveryJournalURL: URL? = nil, presentationCenter: NotificationCenter = .default) {
         self.recoveryJournalURL = recoveryJournalURL
         self.preferences = preferences
+        self.presentationCenter = presentationCenter
         let canonicalHome = URL(fileURLWithPath: codexHome, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath().path
         self.codexHome = canonicalHome
         self.manager = AppServerManager(codexHome: canonicalHome)
@@ -125,6 +140,7 @@ final class AppModel: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        observePresentationChanges()
         appendLog("CodexReset 启动，CODEX_HOME=\(codexHome)", "CodexReset started, CODEX_HOME=\(codexHome)")
         // 暂停对话列表来自本地 sqlite，不依赖 app-server，立即加载
         refreshPausedThreads()
@@ -138,6 +154,29 @@ final class AppModel: ObservableObject {
             }
         }
         Task { await connectAndBegin() }
+    }
+
+    func observePresentationChanges() {
+        guard timeZoneObserver == nil, localeObserver == nil else { return }
+        let center = presentationCenter
+        for name in [NSNotification.Name.NSSystemTimeZoneDidChange, NSLocale.currentLocaleDidChangeNotification] {
+            let observer = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.presentationRevision &+= 1 }
+            }
+            if name == NSNotification.Name.NSSystemTimeZoneDidChange {
+                timeZoneObserver = observer
+            } else {
+                localeObserver = observer
+            }
+        }
+    }
+
+    private func removePresentationObservers() {
+        let center = presentationCenter
+        if let timeZoneObserver { center.removeObserver(timeZoneObserver) }
+        if let localeObserver { center.removeObserver(localeObserver) }
+        timeZoneObserver = nil
+        localeObserver = nil
     }
 
     func connectAndBegin() async {
@@ -199,7 +238,7 @@ final class AppModel: ObservableObject {
         } else {
             print("availability=unknown stale=false")
         }
-        for entry in logLines { print("log: [\(entry.time)] \(entry.display)") }
+        for entry in logLines { print("log: [\(TimePresentation().logTime(entry.time))] \(entry.display)") }
         refreshPausedThreads()
         print("pausedCount=\(pausedThreads.count)")
         for p in pausedThreads {
@@ -232,6 +271,7 @@ final class AppModel: ObservableObject {
         accessibilityMonitorTimer?.invalidate()
         client?.close()
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        removePresentationObservers()
         manager.stopOwnServer()
         NSApp.terminate(nil)
     }
@@ -243,6 +283,7 @@ final class AppModel: ObservableObject {
         accessibilityMonitorTimer?.invalidate()
         client?.close()
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        removePresentationObservers()
         manager.stopOwnServer()
         exit(0)
     }
@@ -445,7 +486,7 @@ final class AppModel: ObservableObject {
         let windows = [snapshot.rateLimits.primary, snapshot.rateLimits.secondary].compactMap { $0 }
         guard automaticRecoveryAllowed,
               let reset = windows.filter({ $0.usedPercent == 100 }).compactMap(\.resetsAt).max() else { return }
-        let delay = Double(reset) - Date().timeIntervalSince1970 + 1
+        let delay = TimePresentation.remainingSeconds(until: reset, now: Date()) + 1
         guard delay > 0, delay < 30 else { return }
         quotaDeadlineTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor in self?.refreshNow() }
@@ -485,8 +526,8 @@ final class AppModel: ObservableObject {
     /// 追加一个窗口点并持久化（保留最近 200 条）
     private func appendResetEvent(windowStart: Int, nextResetAt: Int, usedPercent: Double) {
         let evt = UsageResetEvent(
-            windowStart: Date(timeIntervalSince1970: TimeInterval(windowStart)),
-            nextResetAt: Date(timeIntervalSince1970: TimeInterval(nextResetAt)),
+            windowStart: CodexTimestamp.seconds(windowStart),
+            nextResetAt: CodexTimestamp.seconds(nextResetAt),
             usedPercent: usedPercent
         )
         resetHistory.insert(evt, at: 0)
@@ -494,10 +535,8 @@ final class AppModel: ObservableObject {
             resetHistory.removeLast(resetHistory.count - 200)
         }
         saveResetHistory()
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm"
-        appendLog("记录用量窗口：\(f.string(from: evt.windowStart)) 开始，下次重置 \(f.string(from: evt.nextResetAt))（用量 \(Int(usedPercent))%）",
-                  "Recorded usage window: start \(f.string(from: evt.windowStart)), next reset \(f.string(from: evt.nextResetAt)) (usage \(Int(usedPercent))%)")
+        logLines.append(LogEntry(time: Date(), zh: "", en: "", resetWindow: evt))
+        if logLines.count > 100 { logLines.removeFirst(logLines.count - 100) }
     }
 
     private func loadResetHistory() {
@@ -663,10 +702,7 @@ final class AppModel: ObservableObject {
     // MARK: - 工具
 
     private func appendLog(_ zh: String, _ en: String) {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        let stamp = formatter.string(from: Date())
-        logLines.append(LogEntry(time: stamp, zh: zh, en: en))
+        logLines.append(LogEntry(time: Date(), zh: zh, en: en))
         if logLines.count > 100 { logLines.removeFirst(logLines.count - 100) }
     }
 
@@ -679,17 +715,17 @@ final class AppModel: ObservableObject {
     }
 
     /// 格式化恢复倒计时
-    func countdownText() -> String? {
-        let now = Date().timeIntervalSince1970
+    func countdownText(now: Date = Date()) -> String? {
+        let nowSeconds = now.timeIntervalSince1970
         guard !quotaIsStale, let rl = rateLimits, rl.availability == .exhausted,
               !rl.exhaustedWindows.isEmpty,
               rl.rateLimits.rateLimitReachedType == nil || rl.rateLimits.rateLimitReachedType == "none",
               rl.rateLimits.spendControlReached != true else { return nil }
         let resets = rl.exhaustedWindows.compactMap(\.resetsAt)
         guard resets.count == rl.exhaustedWindows.count,
-              resets.allSatisfy({ Double($0) > now }),
+              resets.allSatisfy({ Double($0) > nowSeconds }),
               let resetsAt = resets.max() else { return nil }
-        let remain = Double(resetsAt) - now
+        let remain = TimePresentation.remainingSeconds(until: resetsAt, now: now)
         if remain <= 0 { return nil }
         let totalMinutes = Int(remain) / 60
         let hours = totalMinutes / 60
