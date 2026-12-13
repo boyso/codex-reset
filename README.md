@@ -1,4 +1,4 @@
-# CodexReset RDZ dla macOS
+# CodexReset
 
 Aplikacja na pasku menu pokazuje wykorzystanie limitów Codex i lokalne godziny ich odnowienia. Może wznowić zaznaczone rozmowy przerwane przez limit. Czeka na potwierdzenie dostępności w Codex. Nie zmienia limitów konta.
 
