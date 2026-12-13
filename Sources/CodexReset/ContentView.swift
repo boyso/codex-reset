@@ -257,6 +257,7 @@ struct ContentView: View {
 
     private func windowBar(title: String, window: RateLimitWindow, color: Color) -> some View {
         let percent = window.usedPercent
+        let reset = resetText(window)
         return HStack(spacing: 8) {
             Text(title)
                 .font(.caption)
@@ -269,13 +270,14 @@ struct ContentView: View {
                 .font(.caption)
                 .monospacedDigit()
                 .frame(width: 38, alignment: .trailing)
-            Text(resetText(window))
+            Text(reset)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
                 .frame(width: 138, alignment: .trailing)
-                .help(L("系统时区：", "System time zone: ") + TimePresentation().timeZoneLabel)
+                .help(L("重置时间：", "Reset: ") + reset + " · " +
+                      L("系统时区：", "System time zone: ") + TimePresentation().timeZoneLabel)
         }
     }
 
