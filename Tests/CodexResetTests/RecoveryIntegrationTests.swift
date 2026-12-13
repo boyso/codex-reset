@@ -1,5 +1,7 @@
 import XCTest
+#if SWIFT_PACKAGE
 @testable import CodexReset
+#endif
 
 final class MockRecoveryRPC: AppServerRPC {
     var submissionGeneration = 0

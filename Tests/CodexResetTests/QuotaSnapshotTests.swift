@@ -1,5 +1,7 @@
 import XCTest
+#if SWIFT_PACKAGE
 @testable import CodexReset
+#endif
 
 final class QuotaSnapshotTests: XCTestCase {
     private func snapshot(_ primary: String = "null", _ secondary: String = "null", reached: String = "null", plan: String = "plus", limit: String = "codex") throws -> AccountRateLimits {

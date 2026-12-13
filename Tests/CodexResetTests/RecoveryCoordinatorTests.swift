@@ -1,5 +1,7 @@
 import XCTest
+#if SWIFT_PACKAGE
 @testable import CodexReset
+#endif
 
 @MainActor
 final class RecoveryCoordinatorTests: XCTestCase {

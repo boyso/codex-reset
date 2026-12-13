@@ -1,6 +1,8 @@
 import XCTest
 import SQLite3
+#if SWIFT_PACKAGE
 @testable import CodexReset
+#endif
 
 /// Minimal projections of the locally verified state_5/thread_history_1 schemas.
 /// All contents are synthetic; no installed Codex files are opened by these tests.

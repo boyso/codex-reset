@@ -10,3 +10,9 @@
 
 # Release artifacts (built locally, assets uploaded to GitHub Releases)
 dist/
+
+# Xcode
+xcuserdata/
+DerivedData/
+*.xcarchive/
+*.xcuserstate

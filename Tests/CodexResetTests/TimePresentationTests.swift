@@ -1,6 +1,8 @@
 import Foundation
 import XCTest
+#if SWIFT_PACKAGE
 @testable import CodexReset
+#endif
 
 final class TimePresentationTests: XCTestCase {
     private let english24 = Locale(identifier: "en_GB")

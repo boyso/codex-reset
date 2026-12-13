@@ -1,7 +1,9 @@
 import AppKit
 import SwiftUI
 import XCTest
+#if SWIFT_PACKAGE
 @testable import CodexReset
+#endif
 
 final class PanelTests: XCTestCase {
     @MainActor

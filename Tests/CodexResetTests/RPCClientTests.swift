@@ -1,5 +1,7 @@
 import XCTest
+#if SWIFT_PACKAGE
 @testable import CodexReset
+#endif
 
 private final class LoopbackTextTransport: RPCTextTransport {
     var onText: ((String) -> Void)?

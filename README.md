@@ -6,6 +6,17 @@ Aplikacja na pasku menu pokazuje wykorzystanie limitów Codex i lokalne godziny 
 
 Potrzebujesz macOS 14 lub nowszego, narzędzi Xcode z obsługą Swift oraz zgodnego, zalogowanego Codex CLI. Obsługiwany jest m.in. plik wykonywalny dostarczany z ChatGPT dla macOS. Własną, zaufaną ścieżkę bezwzględną można wskazać przez CODEX_CLI_PATH. Katalog danych wyznacza CODEX_HOME, domyślnie ~/.codex.
 
+### Podpis w Xcode
+
+1. Otwórz [CodexReset.xcodeproj](CodexReset.xcodeproj) i wybierz schemat **CodexReset** oraz **My Mac**.
+2. W nawigatorze projektu wybierz **CodexReset**, następnie w sekcji **Targets** wybierz **CodexReset** i otwórz **Signing & Capabilities**.
+3. Dla obu konfiguracji pozostaw zaznaczone **Automatically manage signing** i wybierz swój **Team**. Identyfikator pakietu to `io.github.redzior36.CodexReset`. Zmień go, jeśli jest już zajęty. Zmiana identyfikatora tworzy osobny zestaw preferencji.
+4. Użyj **Product → Run** do uruchomienia lokalnego lub **Product → Archive** do przygotowania archiwum. W Organizer wybierz **Distribute App** i sposób dystrybucji odpowiedni dla Twojego konta.
+
+Repozytorium nie zawiera identyfikatora zespołu ani certyfikatów. Hardened Runtime jest włączony. App Sandbox jest wyłączony ze względu na dostęp do lokalnych baz Codex i uruchamianie CLI. Testy uruchomisz przez **Product → Test**. Target testowy działa niezależnie od procesu aplikacji.
+
+### Budowanie przez Swift Package Manager
+
 ```sh
 swift test
 ./make_app.sh
