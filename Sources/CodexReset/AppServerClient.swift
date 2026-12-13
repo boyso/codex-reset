@@ -204,7 +204,7 @@ final class AppServerClient: AppServerRPC, @unchecked Sendable {
         timeoutTasks.values.forEach { $0.cancel() }
         timeoutTasks.removeAll()
         lock.unlock()
-        continuations.forEach { $0.resume(throwing: WebSocketClient.Error.closed) }
+        continuations.forEach { $0.resume(throwing: TransportError.closed) }
     }
 
     private func nextRequestId() -> Int {

@@ -17,6 +17,9 @@ struct RateLimitWindow: Decodable {
         }
         resetsAt = try values.decodeIfPresent(Int.self, forKey: .resetsAt)
         windowDurationMins = try values.decodeIfPresent(Int.self, forKey: .windowDurationMins)
+        if let reset = resetsAt, !(0...253402300799).contains(reset) {
+            throw DecodingError.dataCorruptedError(forKey: .resetsAt, in: values, debugDescription: "Expected Unix seconds")
+        }
         if let duration = windowDurationMins, duration <= 0 {
             throw DecodingError.dataCorruptedError(forKey: .windowDurationMins, in: values, debugDescription: "Window duration must be positive")
         }
@@ -57,14 +60,22 @@ struct AccountRateLimits: Decodable {
         case available, exhausted, unknown
     }
 
-    var availability: Availability {
-        let snapshot = rateLimits
-        if snapshot.spendControlReached == true ||
-            (snapshot.rateLimitReachedType != nil && snapshot.rateLimitReachedType != "none") ||
-            snapshot.windows.contains(where: { $0.usedPercent == 100 }) {
-            return .exhausted
+    func hasExpiredWindow(at now: Date) -> Bool {
+        ([rateLimits] + Array((rateLimitsByLimitId ?? [:]).values)).contains { bucket in
+            bucket.windows.contains { window in
+                window.resetsAt.map { Double($0) <= now.timeIntervalSince1970 } ?? false
+            }
         }
-        return snapshot.windows.isEmpty ? .unknown : .available
+    }
+
+    var availability: Availability {
+        let buckets = [rateLimits] + Array((rateLimitsByLimitId ?? [:]).values)
+        if buckets.contains(where: { bucket in
+            bucket.spendControlReached == true ||
+                (bucket.rateLimitReachedType != nil && bucket.rateLimitReachedType != "none") ||
+                bucket.windows.contains(where: { $0.usedPercent == 100 })
+        }) { return .exhausted }
+        return buckets.contains(where: { $0.windows.isEmpty }) ? .unknown : .available
     }
 
     var exhaustedWindows: [RateLimitWindow] {

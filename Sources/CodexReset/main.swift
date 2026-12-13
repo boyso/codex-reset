@@ -3,21 +3,13 @@ import AppKit
 // 全局持有 AppModel，供信号处理器做退出清理
 var globalModel: AppModel?
 
-// 优雅退出：先停掉自起的 app-server 子进程
-signal(SIGTERM) { _ in
-    Task { @MainActor in
-        globalModel?.stopAndExit()
-    }
-}
-signal(SIGINT) { _ in
-    Task { @MainActor in
-        globalModel?.stopAndExit()
-    }
-}
-signal(SIGHUP) { _ in
-    Task { @MainActor in
-        globalModel?.stopAndExit()
-    }
+// Dispatch on the main queue instead of allocating Swift tasks inside signal handlers.
+let shutdownSources = [SIGTERM, SIGINT, SIGHUP].map { number in
+    signal(number, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+    source.setEventHandler { MainActor.assumeIsolated { globalModel?.stopAndExit() } }
+    source.resume()
+    return source
 }
 
 // 无头模式：--continue <threadId> 立即继续指定线程后退出
@@ -53,6 +45,5 @@ MainActor.assumeIsolated {
     globalModel = model
     let menuBarController = MenuBarController(model: model)
     model.start()
-    _ = menuBarController
-    app.run()
+    withExtendedLifetime(menuBarController) { app.run() }
 }

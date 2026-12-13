@@ -1,51 +1,4 @@
 import Foundation
-import AppKit
-import ApplicationServices
-
-/// GUI 自动化回退（Path B）：先用深链打开 Codex 对应对话，再粘贴「继续」并回车。
-/// 依赖辅助功能权限（System Events）。
-struct AppleScriptAutomation {
-    /// Exact conversation and draft identity cannot be verified with coordinate clicks.
-    /// Keep GUI submission unavailable until a supported targeting adapter can prove both.
-    static func sendContinue(threadId: String, command: String) throws {
-        throw JSONRPCError(code: -1, message: "GUI targeting cannot be verified; open the conversation and continue manually", data: nil)
-    }
-
-    static func activateApp() throws {
-        try runAppleScript(#"tell application id "com.openai.codex" to activate"#)
-    }
-
-    /// 检测辅助功能权限
-    static func hasAccessibilityPermission() -> Bool {
-        AXIsProcessTrusted()
-    }
-
-    /// 打开「系统设置 → 隐私与安全性 → 辅助功能」
-    static func openAccessibilitySettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    @discardableResult
-    static func runAppleScript(_ script: String) throws -> String {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        proc.arguments = ["-e", script]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = pipe
-        try proc.run()
-        proc.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        guard proc.terminationStatus == 0 else {
-            let msg = String(data: data, encoding: .utf8) ?? "AppleScript 失败"
-            throw JSONRPCError(code: -1, message: msg, data: nil)
-        }
-        return String(data: data, encoding: .utf8) ?? ""
-    }
-}
-
 /// Submission outcomes describe delivery, not whether the resumed task finished.
 /// GUI submission remains blocked when exact targeting cannot be independently verified.
 @MainActor
@@ -79,17 +32,7 @@ final class AutoContinueEngine {
     }
 
     static func quotaAllowsRecovery(_ snapshot: AccountRateLimits, now: Date = Date()) -> Bool {
-        // Use protocol fields directly so recovery does not depend on a particular
-        // quota presentation. Any additional reported block conservatively defers.
-        let buckets = [snapshot.rateLimits] + Array((snapshot.rateLimitsByLimitId ?? [:]).values)
-        return buckets.allSatisfy { bucket in
-            let windows = [bucket.primary, bucket.secondary].compactMap { $0 }
-            return !windows.isEmpty && windows.allSatisfy {
-                (0..<100).contains($0.usedPercent) && ($0.windowDurationMins.map { $0 > 0 } ?? true) &&
-                ($0.resetsAt.map { Double($0) > now.timeIntervalSince1970 } ?? true)
-            } && bucket.spendControlReached != true &&
-            (bucket.rateLimitReachedType == nil || bucket.rateLimitReachedType == "none")
-        }
+        snapshot.availability == .available && !snapshot.hasExpiredWindow(at: now)
     }
 
     func submit(client: AppServerRPC?, candidate: RecoveryCandidate, command: String, accountId: String, userId: String,

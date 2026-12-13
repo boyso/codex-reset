@@ -5,11 +5,11 @@
     <key>CFBundleExecutable</key>
     <string>CodexReset</string>
     <key>CFBundleIdentifier</key>
-    <string>com.codexreset.CodexReset</string>
+    <string>io.github.redzior36.CodexReset</string>
     <key>CFBundleName</key>
     <string>CodexReset</string>
     <key>CFBundleDisplayName</key>
-    <string>CodexReset</string>
+    <string>CodexReset RDZ</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIconName</key>
@@ -30,8 +30,6 @@
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
-    <key>NSAppleEventsUsageDescription</key>
-    <string>用于自动控制 Codex 桌面 app 继续对话（GUI 自动化回退通道）</string>
     <key>NSHumanReadableCopyright</key>
     <string>CodexReset</string>
 </dict>

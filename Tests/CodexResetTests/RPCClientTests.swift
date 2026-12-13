@@ -15,13 +15,13 @@ final class RPCClientTests: XCTestCase {
         let transport = LoopbackTextTransport()
         let client = AppServerClient(ws: transport)
         transport.send = { _ in
-            transport.onClose?(WebSocketClient.Error.closed)
-            throw WebSocketClient.Error.closed
+            transport.onClose?(TransportError.closed)
+            throw TransportError.closed
         }
         do {
             _ = try await client.request("turn/start", params: ["threadId": "synthetic"], timeoutSeconds: 1)
             XCTFail("Disconnect should fail request")
-        } catch { XCTAssertTrue(error is WebSocketClient.Error) }
+        } catch { XCTAssertTrue(error is TransportError) }
     }
 
     func testResponseIsNotConfusedWithSubmissionOrNotification() async throws {
@@ -151,7 +151,7 @@ final class ControlProxyTests: XCTestCase {
         do {
             _ = try await client.request("synthetic/write", params: ["synthetic": String(repeating: "x", count: 2 * 1024 * 1024)], timeoutSeconds: 2)
             XCTFail("Closed proxy must reject the write")
-        } catch { XCTAssertTrue(error is WebSocketClient.Error || error is AppServerRequestTimeout) }
+        } catch { XCTAssertTrue(error is TransportError || error is AppServerRequestTimeout) }
     }
 
 }

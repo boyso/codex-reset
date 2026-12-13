@@ -78,6 +78,11 @@ final class MenuBarController: NSObject {
             return
         }
 
+        guard rl.availability != .unknown else {
+            button.image = nil
+            button.title = "Codex ?"
+            return
+        }
         let window = rl.exhaustedWindows.first ?? rl.rateLimits.windows.first
         button.image = rl.availability == .exhausted && rl.exhaustedWindows.isEmpty
             ? nil : window.map { usageRingImage(percent: $0.usedPercent) }

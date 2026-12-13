@@ -1,13 +1,15 @@
 import Foundation
 import Darwin
 
+enum TransportError: Error { case closed, notConnected }
+
 /// The current CLI exposes desktop control as newline-delimited JSON through
 /// `app-server proxy`. This child is only a proxy; closing it never stops the daemon.
 final class ControlProxyTransport: RPCTextTransport {
     var onText: ((String) -> Void)?
     var onClose: ((Swift.Error?) -> Void)?
     private let binary: String
-    private let socketPath: String
+    private let socketPath: String?
     private let codexHome: String
     private let process = Process()
     private let input = Pipe()
@@ -15,7 +17,7 @@ final class ControlProxyTransport: RPCTextTransport {
     private let lock = NSLock()
     private var closed = false
 
-    init(binary: String, socketPath: String, codexHome: String) {
+    init(binary: String, socketPath: String?, codexHome: String) {
         self.binary = binary
         self.socketPath = socketPath
         self.codexHome = codexHome
@@ -23,7 +25,7 @@ final class ControlProxyTransport: RPCTextTransport {
 
     func connect() throws {
         process.executableURL = URL(fileURLWithPath: binary)
-        process.arguments = ["app-server", "proxy", "--sock", socketPath]
+        process.arguments = socketPath.map { ["app-server", "proxy", "--sock", $0] } ?? ["app-server", "--listen", "stdio://"]
         var environment = ProcessInfo.processInfo.environment
         environment["CODEX_HOME"] = codexHome
         process.environment = environment
@@ -32,7 +34,7 @@ final class ControlProxyTransport: RPCTextTransport {
         process.standardError = FileHandle.nullDevice
         let writer = input.fileHandleForWriting.fileDescriptor
         guard fcntl(writer, F_SETNOSIGPIPE, 1) == 0,
-              fcntl(writer, F_SETFL, fcntl(writer, F_GETFL) | O_NONBLOCK) == 0 else { throw WebSocketClient.Error.notConnected }
+              fcntl(writer, F_SETFL, fcntl(writer, F_GETFL) | O_NONBLOCK) == 0 else { throw TransportError.notConnected }
         try process.run()
         try? input.fileHandleForReading.close()
         try? output.fileHandleForWriting.close()
@@ -44,7 +46,7 @@ final class ControlProxyTransport: RPCTextTransport {
     func sendText(_ text: String) throws {
         lock.lock()
         defer { lock.unlock() }
-        guard !closed, process.isRunning else { throw WebSocketClient.Error.closed }
+        guard !closed, process.isRunning else { throw TransportError.closed }
         let data = Data((text + "\n").utf8)
         let writer = input.fileHandleForWriting.fileDescriptor
         let deadline = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
@@ -61,7 +63,7 @@ final class ControlProxyTransport: RPCTextTransport {
                     _ = poll(&descriptor, 1, 100)
                     continue
                 }
-                throw WebSocketClient.Error.closed
+                throw TransportError.closed
             }
         }
     }

@@ -56,6 +56,7 @@ final class RecoveryIntegrationTests: XCTestCase {
     override func setUp() async throws {
         suite = "recovery-tests-" + UUID().uuidString
         preferences = UserDefaults(suiteName: suite)!
+        preferences.set(true, forKey: "autoContinue")
         store = try SyntheticRecoveryStore()
         try store.add()
         try store.add("two")
@@ -225,8 +226,14 @@ final class RecoveryIntegrationTests: XCTestCase {
         XCTAssertEqual(model.selectedThreadIds, ["two"])
     }
 
-    func testGUIFallbackRefusesUnverifiableTargetWithoutTyping() {
-        XCTAssertThrowsError(try AppleScriptAutomation.sendContinue(threadId: "synthetic", command: "Continue"))
+    func testFreshInstallRequiresExplicitOptIn() async {
+        preferences.removeObject(forKey: "autoContinue")
+        let app = model()
+        XCTAssertFalse(app.autoContinue)
+        app.selectedThreadIds = ["one"]
+        let rpc = MockRecoveryRPC()
+        await app.reconcileRecovery(using: rpc)
+        XCTAssertTrue(rpc.starts.isEmpty)
     }
 
     func testAdditionalQuotaBucketAndUnknownSnapshotBlockRecovery() {

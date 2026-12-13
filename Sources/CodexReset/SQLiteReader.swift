@@ -99,64 +99,10 @@ final class SQLiteReader {
         return result
     }
 
-    /// 判断是否为子代理线程（state 库 source 以 {"subagent" 开头）
-    private func isSubagentThread(threadId: String) -> Bool {
-        guard let source = threadSource(threadId: threadId) else { return false }
-        return source.trimmingCharacters(in: .whitespaces).hasPrefix(#"{"subagent""#)
-    }
-
-    private func threadSource(threadId: String) -> String? {
-        queryRow(path: stateDbPath,
-                 sql: "SELECT source FROM threads WHERE id = ?",
-                 args: [threadId])?[0] as? String
-    }
-
-    /// 标题回退：state 库无记录时，从该线程最早一条 userMessage 提取前 40 字作为标题
-    private func fallbackTitle(threadId: String) -> String? {
-        guard let row = queryRow(path: threadHistoryPath, sql: """
-            SELECT item_json
-            FROM thread_items
-            WHERE thread_id = ? AND item_type = 'userMessage'
-            ORDER BY rollout_ordinal ASC
-            LIMIT 1
-        """, args: [threadId]),
-        let json = row[0] as? String,
-        let data = json.data(using: .utf8),
-        let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-        let content = obj["content"] as? [[String: Any]],
-        let first = content.first,
-        let text = first["text"] as? String else { return nil }
-
-        let cleaned = text
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return nil }
-        return String(cleaned.prefix(40))
-    }
-
-    /// 显示用标题：Codex 会把对话标题自动更新为最新一条 userMessage（如自动发送的「继续」），
-    /// 导致列表标题变成「继续」等无意义短标题。这里做智能回退：
-    /// 优先用 state 标题；若它是无意义的短标题（<=2 字，如「继续」），回退到最早 userMessage（原始任务）。
+    // Never use message bodies as a fallback title.
     private func displayTitle(threadId: String, stateTitle: String?) -> String {
-        if let stateTitle, !stateTitle.isEmpty, stateTitle.count >= 3 {
-            return stateTitle
-        }
-        if let fb = fallbackTitle(threadId: threadId), !fb.isEmpty {
-            return fb
-        }
-        return stateTitle ?? "未命名对话"
-    }
-
-    private func threadTitle(threadId: String) -> String? {
-        queryRow(path: stateDbPath,
-                 sql: "SELECT title FROM threads WHERE id = ?",
-                 args: [threadId])?[0] as? String
-    }
-
-    private func threadCwd(threadId: String) -> String? {
-        queryRow(path: stateDbPath,
-                 sql: "SELECT cwd FROM threads WHERE id = ?",
-                 args: [threadId])?[0] as? String
+        if let title = stateTitle, !title.isEmpty { return title }
+        return L("未命名对话", "Untitled chat") + " · " + threadId.prefix(8)
     }
 
     /// 从错误 JSON 中提取 "try again at ..." 恢复提示
@@ -263,91 +209,5 @@ final class SQLiteReader {
         }
         sqlite3_busy_timeout(db, 5000)
         return db
-    }
-}
-
-// MARK: - config.toml 读取
-
-/// 读取 ~/.codex/config.toml 中的相关配置
-struct CodexConfig {
-    let remoteControlEnabled: Bool
-
-    static func load(codexHome: String) -> CodexConfig {
-        let path = codexHome + "/config.toml"
-        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else {
-            return CodexConfig(remoteControlEnabled: false)
-        }
-        var remoteControl = false
-        var inFeatures = false
-        for rawLine in content.components(separatedBy: "\n") {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("[") && line.hasSuffix("]") {
-                inFeatures = (line == "[features]")
-                continue
-            }
-            if inFeatures && line.hasPrefix("remote_control") {
-                remoteControl = line.lowercased().contains("true")
-            }
-        }
-        return CodexConfig(remoteControlEnabled: remoteControl)
-    }
-
-    /// 写入 [features] remote_control = true/false（保留原有内容；需重启 Codex 桌面 app 生效）
-    /// 注意：必须复用已有的 [features] 段，不能重复定义，否则 TOML 报 duplicate key
-    @discardableResult
-    static func setRemoteControl(codexHome: String, enabled: Bool) -> Bool {
-        let path = codexHome + "/config.toml"
-        let content = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
-        var lines = content.components(separatedBy: "\n")
-        let value = enabled ? "true" : "false"
-
-        // 找到所有段标题行（以 [ 开头 ] 结尾）
-        let sectionIndices = lines.indices.filter {
-            let t = lines[$0].trimmingCharacters(in: .whitespaces)
-            return t.hasPrefix("[") && t.hasSuffix("]")
-        }
-        // 定位 [features] 段
-        var featuresStart: Int?
-        for idx in sectionIndices where lines[idx].trimmingCharacters(in: .whitespaces) == "[features]" {
-            featuresStart = idx
-            break
-        }
-
-        var modified = false
-        if let start = featuresStart {
-            // 段范围：start ..< 下一个段标题（或文件末尾）
-            let end = sectionIndices.first(where: { $0 > start }) ?? lines.count
-            var inserted = false
-            for i in start..<end {
-                if lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("remote_control") {
-                    lines[i] = "remote_control = \(value)"
-                    inserted = true
-                    modified = true
-                    break
-                }
-            }
-            if !inserted {
-                // 在段内末尾插入
-                lines.insert("remote_control = \(value)", at: end)
-                modified = true
-            }
-        } else {
-            // 完全没有 [features] 段才追加新段
-            while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
-                lines.removeLast()
-            }
-            lines.append("")
-            lines.append("[features]")
-            lines.append("remote_control = \(value)")
-            modified = true
-        }
-
-        guard modified else { return true }
-        do {
-            try lines.joined(separator: "\n").write(toFile: path, atomically: true, encoding: .utf8)
-            return true
-        } catch {
-            return false
-        }
     }
 }

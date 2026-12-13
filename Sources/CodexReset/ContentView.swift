@@ -139,21 +139,10 @@ struct ContentView: View {
         TimePresentation().dateAndTime(date)
     }
 
-    /// 底部：辅助功能状态（左）+ 退出（右）
     private var footer: some View {
         HStack(spacing: 8) {
-            if model.accessibilityAuthorized {
-                Label(L("辅助功能已授权", "Accessibility granted"), systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-            } else {
-                Label(L("辅助功能未授权", "Accessibility not granted"),
-                      systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                Button(L("授权", "Grant")) {
-                    model.openAccessibilitySettings()
-                }
-                .font(.caption)
-            }
+            Label("CodexReset RDZ", systemImage: "lock.shield")
+                .foregroundStyle(.secondary)
             Spacer()
             Button(L("退出", "Quit")) {
                 model.quit()
@@ -193,7 +182,7 @@ struct ContentView: View {
     private var statusColor: Color {
         guard !model.quotaIsStale, let rl = model.rateLimits else { return .gray }
         if rl.availability == .exhausted { return .red }
-        guard let highest = rl.rateLimits.windows.map(\.usedPercent).max() else { return .gray }
+        guard rl.availability == .available, let highest = rl.rateLimits.windows.map(\.usedPercent).max() else { return .gray }
         return highest >= 80 ? .orange : .green
     }
 
@@ -494,6 +483,12 @@ struct ContentView: View {
             )
     }
 
+    private var canContinue: Bool {
+        !model.isWorking && !model.selectedThreadIds.isEmpty && !model.quotaIsStale &&
+        model.rateLimits?.availability == .available &&
+        !model.continueCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var controlsSection: some View {
         softCard {
             // 主开关：用量恢复后自动继续
@@ -580,8 +575,8 @@ struct ContentView: View {
                 )
             }
             .buttonStyle(.plain)
-            .disabled(model.isWorking)
-            .opacity(model.isWorking ? 0.75 : 1)
+            .disabled(!canContinue)
+            .opacity(canContinue ? 1 : 0.5)
         }
     }
 

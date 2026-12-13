@@ -24,6 +24,14 @@ final class QuotaSnapshotTests: XCTestCase {
         XCTAssertEqual(try snapshot("null", "null", reached: "\"rate_limit_reached\"").availability, .exhausted)
     }
 
+    func testAdditionalBlockAndExpiredSnapshotCannotShowReady() throws {
+        let data = Data(#"{"rateLimits":{"secondary":{"usedPercent":2}},"rateLimitsByLimitId":{"other":{"primary":{"usedPercent":100}}}}"#.utf8)
+        XCTAssertEqual(try JSONDecoder().decode(AccountRateLimits.self, from: data).availability, .exhausted)
+        let old = try snapshot(#"{"usedPercent":2,"resetsAt":100}"#)
+        XCTAssertTrue(old.hasExpiredWindow(at: Date(timeIntervalSince1970: 100)))
+        XCTAssertThrowsError(try snapshot(#"{"usedPercent":2,"resetsAt":1797166269000}"#))
+    }
+
     func testWeeklyLimitBlocksWithoutFiveHourWindow() throws {
         let weekly = "{\"usedPercent\":100,\"windowDurationMins\":10080}"
         let limits = try snapshot("null", weekly)
