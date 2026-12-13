@@ -3,11 +3,20 @@ import AppKit
 
 /// 一条日志：同时保存中英文，展示时按当前语言渲染（切换语言后旧日志也会跟随切换）
 struct LogEntry {
-    let time: String
+    let time: Date
     let zh: String
     let en: String
+    var resetWindow: UsageResetEvent? = nil
     /// 按当前语言取展示文案
-    var display: String { L(zh, en) }
+    var display: String { display(using: TimePresentation()) }
+
+    func display(using dates: TimePresentation) -> String {
+        guard let resetWindow else { return L(zh, en) }
+        let start = dates.dateAndTime(resetWindow.windowStart)
+        let next = dates.dateAndTime(resetWindow.nextResetAt)
+        return L("记录用量窗口：\(start) 开始，下次重置 \(next)（用量 \(Int(resetWindow.usedPercent))%）",
+                 "Recorded usage window: start \(start), next reset \(next) (usage \(Int(resetWindow.usedPercent))%)")
+    }
 }
 
 /// 全局应用状态与编排：连接 app-server → 轮询用量 → 定位暂停线程 → 到点自动继续
@@ -46,6 +55,11 @@ final class AppModel: ObservableObject {
     /// 5 小时窗口时间线（每次用量重置记录一个点）
     @Published var resetHistory: [UsageResetEvent] = []
 
+    @Published private(set) var presentationRevision = 0
+    private let presentationCenter: NotificationCenter
+    private var timeZoneObserver: NSObjectProtocol?
+    private var localeObserver: NSObjectProtocol?
+
     let codexHome: String
     let manager: AppServerManager
     private let reader: SQLiteReader
@@ -55,7 +69,8 @@ final class AppModel: ObservableObject {
     /// 记录上一次是否处于「已到上限」状态，用于恢复检测
     private var wasLimited = false
 
-    init(codexHome: String = AppModel.defaultCodexHome()) {
+    init(codexHome: String = AppModel.defaultCodexHome(), presentationCenter: NotificationCenter = .default) {
+        self.presentationCenter = presentationCenter
         self.codexHome = codexHome
         self.manager = AppServerManager(codexHome: codexHome)
         self.reader = SQLiteReader(codexHome: codexHome)
@@ -86,6 +101,7 @@ final class AppModel: ObservableObject {
     // MARK: - 启动
 
     func start() {
+        observePresentationChanges()
         appendLog("CodexReset 启动，CODEX_HOME=\(codexHome)", "CodexReset started, CODEX_HOME=\(codexHome)")
         // 清理上次残留的 app-server 进程（app 异常退出后其子进程可能仍持有线程写锁）
         cleanupOrphanAppServers()
@@ -93,6 +109,27 @@ final class AppModel: ObservableObject {
         refreshPausedThreads()
         refreshAllThreads()
         Task { await connectAndBegin() }
+    }
+
+    func observePresentationChanges() {
+        guard timeZoneObserver == nil, localeObserver == nil else { return }
+        for name in [NSNotification.Name.NSSystemTimeZoneDidChange, NSLocale.currentLocaleDidChangeNotification] {
+            let observer = presentationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.presentationRevision &+= 1 }
+            }
+            if name == NSNotification.Name.NSSystemTimeZoneDidChange {
+                timeZoneObserver = observer
+            } else {
+                localeObserver = observer
+            }
+        }
+    }
+
+    private func removePresentationObservers() {
+        if let timeZoneObserver { presentationCenter.removeObserver(timeZoneObserver) }
+        if let localeObserver { presentationCenter.removeObserver(localeObserver) }
+        timeZoneObserver = nil
+        localeObserver = nil
     }
 
     /// 杀掉残留的 "codex app-server --listen" 进程并等待其释放线程写锁。
@@ -140,7 +177,7 @@ final class AppModel: ObservableObject {
             print("secondary.usedPercent=\(rl.rateLimits.secondary?.usedPercent ?? -1) resetsAt=\(rl.rateLimits.secondary?.resetsAt ?? 0) windowMins=\(rl.rateLimits.secondary?.windowDurationMins ?? 0)")
             print("reached=\(rl.rateLimits.rateLimitReachedType ?? "nil") credits=\(rl.rateLimits.credits?.balance ?? "nil")")
         }
-        for entry in logLines { print("log: [\(entry.time)] \(entry.display)") }
+        for entry in logLines { print("log: [\(TimePresentation().logTime(entry.time))] \(entry.display)") }
         refreshPausedThreads()
         print("pausedCount=\(pausedThreads.count)")
         for p in pausedThreads {
@@ -164,12 +201,14 @@ final class AppModel: ObservableObject {
 
     /// 退出：清理自起的 app-server 子进程
     func quit() {
+        removePresentationObservers()
         manager.stopOwnServer()
         NSApp.terminate(nil)
     }
 
     /// 收到终止信号时的清理（launchd 停止 / kill）
     func stopAndExit() {
+        removePresentationObservers()
         manager.stopOwnServer()
         exit(0)
     }
@@ -304,8 +343,8 @@ final class AppModel: ObservableObject {
     /// 追加一个窗口点并持久化（保留最近 200 条）
     private func appendResetEvent(windowStart: Int, nextResetAt: Int, usedPercent: Double) {
         let evt = UsageResetEvent(
-            windowStart: Date(timeIntervalSince1970: TimeInterval(windowStart)),
-            nextResetAt: Date(timeIntervalSince1970: TimeInterval(nextResetAt)),
+            windowStart: CodexTimestamp.seconds(windowStart),
+            nextResetAt: CodexTimestamp.seconds(nextResetAt),
             usedPercent: usedPercent
         )
         resetHistory.insert(evt, at: 0)
@@ -313,10 +352,8 @@ final class AppModel: ObservableObject {
             resetHistory.removeLast(resetHistory.count - 200)
         }
         saveResetHistory()
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm"
-        appendLog("记录用量窗口：\(f.string(from: evt.windowStart)) 开始，下次重置 \(f.string(from: evt.nextResetAt))（用量 \(Int(usedPercent))%）",
-                  "Recorded usage window: start \(f.string(from: evt.windowStart)), next reset \(f.string(from: evt.nextResetAt)) (usage \(Int(usedPercent))%)")
+        logLines.append(LogEntry(time: Date(), zh: "", en: "", resetWindow: evt))
+        if logLines.count > 100 { logLines.removeFirst(logLines.count - 100) }
     }
 
     private func loadResetHistory() {
@@ -495,10 +532,7 @@ final class AppModel: ObservableObject {
     // MARK: - 工具
 
     private func appendLog(_ zh: String, _ en: String) {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        let stamp = formatter.string(from: Date())
-        logLines.append(LogEntry(time: stamp, zh: zh, en: en))
+        logLines.append(LogEntry(time: Date(), zh: zh, en: en))
         if logLines.count > 100 { logLines.removeFirst(logLines.count - 100) }
     }
 
@@ -511,11 +545,10 @@ final class AppModel: ObservableObject {
     }
 
     /// 格式化恢复倒计时
-    func countdownText() -> String? {
+    func countdownText(now: Date = Date()) -> String? {
         guard let primary = rateLimits?.rateLimits.primary,
               let resetsAt = primary.resetsAt else { return nil }
-        let now = Date().timeIntervalSince1970
-        let remain = Double(resetsAt) - now
+        let remain = TimePresentation.remainingSeconds(until: resetsAt, now: now)
         if remain <= 0 { return L("已恢复", "recovered") }
         let totalMinutes = Int(remain) / 60
         let hours = totalMinutes / 60
