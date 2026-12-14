@@ -335,12 +335,12 @@ final class AppModel: ObservableObject {
 
     /// 刷新暂停对话列表（不自动勾选；勾选完全由用户控制）
     func refreshPausedThreads() {
-        pausedThreads = reader.usageLimitedThreads()
+        pausedThreads = reader.usageLimitedThreads(command: continueCommand)
     }
 
     /// 刷新「全部对话」列表（面板每次打开时调用）
     func refreshAllThreads() {
-        allThreads = reader.allThreads()
+        allThreads = reader.allThreads(command: continueCommand)
     }
 
     /// 所有勾选的对话（暂停 + 全部，按 threadId 去重，保持最新在前）
@@ -434,9 +434,9 @@ final class AppModel: ObservableObject {
     }
 
     /// 在 Codex 桌面 app 中打开指定对话（官方深链 codex://threads/<id>）
-    func openInCodex(threadId: String) {
+    func openInCodex(threadId: String, open: (URL) -> Void = { NSWorkspace.shared.open($0) }) {
         guard let url = URL(string: "codex://threads/\(threadId)") else { return }
-        NSWorkspace.shared.open(url)
+        open(url)
         appendLog("已在 Codex 中打开对话 \(threadId)", "Opened chat \(threadId) in Codex")
     }
 
