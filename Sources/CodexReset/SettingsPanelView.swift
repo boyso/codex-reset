@@ -18,7 +18,7 @@ struct SettingsPanelView: View {
             settingsCard
         }
         .padding(16)
-        .frame(width: 340)
+        .frame(width: 380)
         .background(Color(red: 0.95, green: 0.945, blue: 0.93))
     }
 
@@ -38,7 +38,7 @@ struct SettingsPanelView: View {
                 Text(L("显示全部对话", "Show all chats"))
                     .font(.subheadline)
                 Spacer()
-                Toggle("", isOn: $showAllThreads)
+                Toggle(L("显示全部对话", "Show all chats"), isOn: $showAllThreads)
                     .labelsHidden()
                     .toggleStyle(.switch)
             }
@@ -53,11 +53,12 @@ struct SettingsPanelView: View {
                 Text(L("语言", "Language"))
                     .font(.subheadline)
                 Spacer()
-                Picker("", selection: languageBinding) {
+                Picker(L("语言", "Language"), selection: languageBinding) {
                     Text(L("跟随系统", "System")).tag("system")
                     Text("中文").tag("zh")
                     Text("English").tag("en")
                 }
+                .labelsHidden()
                 .pickerStyle(.segmented)
                 .frame(width: 205)
             }
@@ -80,7 +81,7 @@ struct SettingsPanelView: View {
                 Text(L("通过 Codex 本地协议继续对话：重启 Codex 后生效，无需辅助功能授权",
                        "Continues chats via Codex's local protocol: takes effect after Codex restarts, no accessibility permission needed."))
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.primary.opacity(0.75))
                     .fixedSize(horizontal: false, vertical: true)
             }
         }

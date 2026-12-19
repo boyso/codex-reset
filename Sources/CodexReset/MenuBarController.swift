@@ -47,6 +47,14 @@ final class MenuBarController: NSObject {
             }
             .store(in: &cancellables)
 
+        model.$language
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.settingsWindow?.title = L("CodexReset 设置", "CodexReset Settings")
+            }
+            .store(in: &cancellables)
+
         // 每秒刷新倒计时
         titleTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.updateTitle() }
@@ -127,22 +135,12 @@ final class MenuBarController: NSObject {
 
     /// 打开独立设置窗口（右上角齿轮）：只创建一次，再次点击时前置
     private func showSettingsWindow() {
-        if settingsWindow == nil {
-            let hosting = NSHostingController(rootView: SettingsPanelView().environmentObject(model))
-            if #available(macOS 13.0, *) {
-                hosting.sizingOptions = [.preferredContentSize]
-            }
-            let win = NSWindow(contentViewController: hosting)
-            win.title = L("CodexReset 设置", "CodexReset Settings")
-            win.styleMask = [.titled, .closable, .utilityWindow]
-            win.isReleasedWhenClosed = false
-            win.isMovableByWindowBackground = true
-            settingsWindow = win
-        }
-        guard let win = settingsWindow else { return }
+        let win = settingsWindow ?? Self.makeSettingsWindow(model: model)
+        settingsWindow = win
+        win.title = L("CodexReset 设置", "CodexReset Settings")
         if !win.isVisible {
-            // 首次打开放到主屏中央
-            if let screen = NSScreen.main {
+            // 在弹出面板所在屏幕居中
+            if let screen = popover.contentViewController?.view.window?.screen ?? NSScreen.main {
                 let rect = screen.visibleFrame
                 win.setFrameOrigin(NSPoint(
                     x: rect.midX - win.frame.width / 2,
@@ -152,6 +150,18 @@ final class MenuBarController: NSObject {
         }
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    static func makeSettingsWindow(model: AppModel) -> NSWindow {
+        let hosting = NSHostingController(rootView: SettingsPanelView().environmentObject(model))
+        hosting.sizingOptions = [.preferredContentSize]
+        let window = NSWindow(contentViewController: hosting)
+        // The popover’s light scheme does not propagate to this separate window.
+        window.appearance = NSAppearance(named: .aqua)
+        window.styleMask = [.titled, .closable, .utilityWindow]
+        window.isReleasedWhenClosed = false
+        window.isMovableByWindowBackground = true
+        return window
     }
 
     @objc private func togglePopover() {
