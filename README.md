@@ -1,6 +1,6 @@
 # CodexReset
 
-<img width="1280" height="258" alt="image" src="https://github.com/user-attachments/assets/766c58f1-5264-469b-b641-bfe8787caefa" />
+<img width="1280" height="258" alt="CodexReset red reset button logo" src="https://github.com/user-attachments/assets/766c58f1-5264-469b-b641-bfe8787caefa" />
 
 **An app that keeps Codex on the job.**
 
@@ -13,11 +13,23 @@ command to selected chats once usage is available again.
 
 ---
 
+| Overview | Settings |
+| --- | --- |
+| <img src="Resources/Screenshots/command.png" width="380" alt="Overview showing two paused chats, one checked manually, and Command set to Continue" /> | <img src="Resources/Screenshots/settings.png" width="380" alt="Settings with Show all chats enabled, English selected and remote_control off" /> |
 
-<img width="2048" height="1218" alt="image" src="https://github.com/user-attachments/assets/c4ddef65-c347-40ff-8487-13db60605e76" />
+Select chats in **Overview** and expand **Command** to edit the message.
+Turn off **Auto-continue after usage resets** to stop automatic sends.
 
+<details>
+<summary>Usage History and Log after a simulated reset</summary>
 
+| Usage History | Log |
+| --- | --- |
+| <img src="Resources/Screenshots/history.png" width="380" alt="Usage History showing four five-hour windows and the next reset" /> | <img src="Resources/Screenshots/log.png" width="380" alt="Log showing usage recovery at four percent in a simulated reset" /> |
 
+</details>
+
+*Screenshots use sample chats and simulated usage. No live messages were sent.*
 
 ## Why
 
