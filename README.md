@@ -110,6 +110,7 @@ Then click the menu-bar icon to open the panel. Optionally:
 
 | Setting | Where |
 |---|---|
+| Appearance | Settings → Appearance follows macOS by default. Light and Dark apply immediately to the panel and Settings and persist across launches. |
 | Auto-resume on/off | panel toggle `用量恢复后自动继续` |
 | Command sent | panel `指令` field (default `继续`) |
 | Which conversations | checkbox list in the panel |
