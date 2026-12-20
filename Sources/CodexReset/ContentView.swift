@@ -44,7 +44,13 @@ struct ContentView: View {
         // 浅色主题：全不透明浅色背景
         .background(Color(red: 0.95, green: 0.945, blue: 0.93))
         .preferredColorScheme(.light)
-        .onAppear { model.refreshAllThreads() }
+        .onAppear {
+            model.refreshAccessibility()
+            model.refreshAllThreads()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshAccessibility()
+        }
     }
 
     @ViewBuilder
@@ -146,10 +152,12 @@ struct ContentView: View {
                 Label(L("辅助功能已授权", "Accessibility granted"), systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
             } else {
-                Label(L("辅助功能未授权", "Accessibility not granted"),
-                      systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                Button(L("授权", "Grant")) {
+                Label(L("此版本未获辅助功能权限", "Accessibility off for this build"),
+                      systemImage: "info.circle")
+                    .foregroundStyle(.secondary)
+                    .help(L("仅界面操作需要辅助功能。若开关已开启，请移除旧条目并重新添加当前安装的应用。",
+                            "Only GUI fallback needs Accessibility. If already enabled, remove the old entry and add the installed app again."))
+                Button(L("系统设置…", "Settings…")) {
                     model.openAccessibilitySettings()
                 }
                 .font(.caption)
