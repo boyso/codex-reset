@@ -13,6 +13,9 @@ struct LogEntry {
 /// 全局应用状态与编排：连接 app-server → 轮询用量 → 定位暂停线程 → 到点自动继续
 @MainActor
 final class AppModel: ObservableObject {
+    @Published var appearance: Appearance {
+        didSet { preferences.set(appearance.rawValue, forKey: "appearance") }
+    }
     @Published var connectionMode: String = "connecting"
     @Published var rateLimits: AccountRateLimits?
     @Published var lastError: String?
@@ -46,6 +49,7 @@ final class AppModel: ObservableObject {
     /// 5 小时窗口时间线（每次用量重置记录一个点）
     @Published var resetHistory: [UsageResetEvent] = []
 
+    private let preferences: UserDefaults
     let codexHome: String
     let manager: AppServerManager
     private let reader: SQLiteReader
@@ -55,7 +59,9 @@ final class AppModel: ObservableObject {
     /// 记录上一次是否处于「已到上限」状态，用于恢复检测
     private var wasLimited = false
 
-    init(codexHome: String = AppModel.defaultCodexHome()) {
+    init(codexHome: String = AppModel.defaultCodexHome(), preferences: UserDefaults = .standard) {
+        self.preferences = preferences
+        self.appearance = Appearance(rawValue: preferences.string(forKey: "appearance") ?? "") ?? .system
         self.codexHome = codexHome
         self.manager = AppServerManager(codexHome: codexHome)
         self.reader = SQLiteReader(codexHome: codexHome)

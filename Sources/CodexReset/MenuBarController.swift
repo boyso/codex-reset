@@ -19,6 +19,11 @@ final class MenuBarController: NSObject {
         setup()
     }
 
+    // Both hosting controllers inherit the app appearance, including live system changes.
+    static func bindAppearance(model: AppModel) -> AnyCancellable {
+        model.$appearance.sink { NSApplication.shared.appearance = $0.override }
+    }
+
     private func setup() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
@@ -38,6 +43,8 @@ final class MenuBarController: NSObject {
         popover.contentSize = NSSize(width: 400, height: 760)
         popover.behavior = .transient
         popover.contentViewController = hosting
+
+        Self.bindAppearance(model: model).store(in: &cancellables)
 
         // 数据变化时刷新标题
         model.$rateLimits
@@ -128,15 +135,8 @@ final class MenuBarController: NSObject {
     /// 打开独立设置窗口（右上角齿轮）：只创建一次，再次点击时前置
     private func showSettingsWindow() {
         if settingsWindow == nil {
-            let hosting = NSHostingController(rootView: SettingsPanelView().environmentObject(model))
-            if #available(macOS 13.0, *) {
-                hosting.sizingOptions = [.preferredContentSize]
-            }
-            let win = NSWindow(contentViewController: hosting)
+            let win = Self.makeSettingsWindow(model: model)
             win.title = L("CodexReset 设置", "CodexReset Settings")
-            win.styleMask = [.titled, .closable, .utilityWindow]
-            win.isReleasedWhenClosed = false
-            win.isMovableByWindowBackground = true
             settingsWindow = win
         }
         guard let win = settingsWindow else { return }
@@ -152,6 +152,16 @@ final class MenuBarController: NSObject {
         }
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    static func makeSettingsWindow(model: AppModel) -> NSWindow {
+        let hosting = NSHostingController(rootView: SettingsPanelView().environmentObject(model))
+        hosting.sizingOptions = [.preferredContentSize]
+        let window = NSWindow(contentViewController: hosting)
+        window.styleMask = [.titled, .closable, .utilityWindow]
+        window.isReleasedWhenClosed = false
+        window.isMovableByWindowBackground = true
+        return window
     }
 
     @objc private func togglePopover() {
