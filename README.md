@@ -4,11 +4,9 @@
 
 **An app that keeps Codex on the job.**
 
-A tiny macOS menu-bar companion for the **Codex** desktop app. It watches your
-5-hour / 1-week usage windows, detects conversations that were paused because
-you hit your usage limit, and **automatically resumes them with “继续” (or any
-command) the moment your usage is back** — so you never have to babysit the
-"upgrade / try again at HH:MM" wall again.
+CodexReset is a small macOS menu-bar companion for the **Codex** desktop app.
+When a usage limit interrupts your work, it can send **Continue** or a custom
+command to selected chats once usage is available again.
 
 > Not an official OpenAI product. CodexReset is an independent, open-source
 > utility that only talks to the local Codex app on your own machine.
@@ -29,48 +27,51 @@ and says something like:
 > You've reached your usage limit. Upgrade your plan or top up to continue, or
 > try again at 13:18.
 
-Usage resets on a rolling **5-hour window**, and every paused conversation has
-to be manually continued by switching to it and typing "继续". If you run
-several agents/projects at once, that's a lot of babysitting.
+You can return to each paused chat and type `Continue` yourself. If several
+projects hit the same limit, you may have to repeat that step in every project.
 
 **CodexReset does it for you.**
 
 ## Features
 
-- **Menu-bar status** — live 5h / 1w usage bars, next-reset countdown, plan
-  type and credit balance at a glance.
-- **Auto-resume** — when the 5h window resets, CodexReset automatically sends
-  "继续" to the conversations you've checked. Nothing is pre-selected: tick the
-  paused conversations you care about (or hit "select all"), or add any other
-  conversation from the full list.
-- **Browse all conversations** — every project and its conversations are listed
-  (grouped by project, archived and sub-agent threads filtered out). Check any
-  conversation, even one that isn't paused yet, to have it resumed too.
+- **Menu-bar status** — see usage and the reset countdown when available.
+  Open the panel for your plan and credit balance when Codex reports them.
+- **Usage windows** — the panel labels the primary and secondary bars **5h usage**
+  and **1 week**. These labels assume the standard five-hour and weekly windows.
+- **Auto-resume** — when the app detects a change from limited to available
+  usage, it can send `Continue` to checked chats. Initially, no chats are
+  selected in **Paused chats**. Check individual chats or use **Select all**.
+- **All chats** — expand the list to select other conversations, including
+  ones that aren't paused. Chats are grouped by project, excluding archived
+  and subagent threads.
 - **Double-click to jump** — opens the conversation in Codex via its deep link.
-- **Usage history timeline** — each 5h window reset is recorded automatically,
-  so you can see the exact time usage recovers every day.
-- **Detects pauses for you** — conversations stopped by
-  `usageLimitExceeded` are found automatically, with their recovery time shown.
+- **Usage History** — review observed five-hour windows, their start times,
+  the next reset and usage at the time of recording.
+- **Log** — check the activity log for connection and recovery events.
+- **Pause detection** — the app looks for `usageLimitExceeded` failures and
+  shows the recovery hint when available.
 - **CLI mode** — `--query` prints usage, `--continue <thread_id>` resumes one
   thread from the terminal.
 
 ### How auto-resume works
 
-Two channels, most reliable first:
+The menu-bar app tries the following channels in order.
 
 1. **Local app-server (preferred)** — talks to Codex's bundled local
    app-server (`remote_control` or a spawned private instance) and starts a new
    turn with your command. No accessibility permissions needed.
-2. **GUI fallback** — if the desktop app holds the current conversation, it
+2. **GUI fallback** — if the app-server attempt fails, CodexReset
    deep-links into Codex, focuses the input box, pastes your command and sends
    it with **⌘Enter** (requires **Accessibility** permission).
+   Check the active window and any unsent draft before using this fallback.
 
 ## Requirements
 
 - macOS 14+
 - The [Codex desktop app](https://openai.com/codex/) (this is a companion, it
   doesn't bundle Codex itself)
-- Xcode command line tools for building (`xcode-select --install`)
+- Swift 5.9 or later and the macOS 14 SDK or later. Install Xcode or the
+  Command Line Tools for Xcode (`xcode-select --install`).
 
 ## Install & run
 
@@ -85,56 +86,74 @@ swift build -c release
 ### Use as a menu-bar app (recommended)
 
 ```bash
-./make_app.sh              # builds & installs /Applications/CodexReset.app
-./install_launchagent.sh   # (optional) auto-start at login via LaunchAgent
+./make_app.sh
 ```
 
-Then click the menu-bar icon to open the panel. Optionally:
+Open **CodexReset** from `/Applications` (or `~/Applications` if the system
+folder isn't writable). Click the menu-bar item to open **Overview**, then
+click the gear to open **Settings**. Choose **Language** → **English** to
+follow these examples.
 
-- Give **CodexReset** Accessibility permission (System Settings →
-  Privacy & Security → Accessibility) so the GUI fallback channel can type into
-  Codex. The panel shows a live "Accessibility" status so you know when it's
-  granted.
-- Enable **remote_control** (toggle in the panel, then restart the Codex app)
-  to use the official local protocol channel — no accessibility permission
-  needed, and it survives re-signing.
+To start CodexReset now and at login, run the following instead of opening
+it manually. This optional step installs a LaunchAgent for your user account.
+
+```bash
+./install_launchagent.sh
+```
+
+For GUI fallback, grant **CodexReset** access in **System Settings** →
+**Privacy & Security** → **Accessibility**. Check the status at the bottom
+of the panel. The local app-server channel works independently of Accessibility
+authorization, even if the app is signed again.
 
 ### CLI only
 
+Run these commands from the project directory after the release build.
+The query prints usage and paused chats, including thread IDs and project
+paths. Review the output before sharing it.
+
 ```bash
-.build/release/CodexReset --query                    # usage + paused threads
-.build/release/CodexReset --continue <thread_id>     # resume one thread now
+.build/release/CodexReset --query
+```
+
+To send your command to one chat, set `THREAD_ID` to its ID first. This
+starts a real turn if accepted. The CLI does not use the GUI fallback.
+
+```bash
+.build/release/CodexReset --continue "${THREAD_ID:?Set THREAD_ID to the target chat ID}"
 ```
 
 ## Configuration
 
-| Setting | Where |
+| Control | Where to find it |
 |---|---|
-| Auto-resume on/off | panel toggle `用量恢复后自动继续` |
-| Command sent | panel `指令` field (default `继续`) |
-| Which conversations | checkbox list in the panel |
-| `remote_control` | panel toggle (writes `config.toml`) |
-| `CODEX_HOME` | env var overrides `~/.codex` (advanced) |
+| Language | Settings → **Language** defaults to **System**. Choose **English** or Simplified Chinese to override it. |
+| Chat list | Enable **Show all chats** in Settings to see **All chats** in Overview. Expand it to select conversations. |
+| Automatic sending | Overview → **Auto-continue after usage resets** is on by default. Turn it off to keep your selections without sending automatically. |
+| Command | In Overview, expand **Command** to edit the message. The built-in default follows the language (`Continue` in English). Custom text is preserved. |
+| Manual sending | **Continue Now** attempts to resume selected chats immediately. |
+| `remote_control` | The switch in Settings writes to `config.toml`. Restart Codex for changes to take effect on versions that support this feature. Newer versions may ignore it. |
+| `CODEX_HOME` | Set this environment variable before launch to override the default Codex directory (`~/.codex`). |
 
 ## Privacy
 
-- CodexReset reads only **local** files (`~/.codex` state and history
-  databases, read-only) and talks to Codex's local app-server over a local
-  socket.
-- No data leaves your machine. No account, no telemetry.
+CodexReset reads local Codex state and history databases in read-only mode
+and communicates with the local Codex app-server. It has no separate account
+or telemetry. Commands sent through Codex use your normal Codex connection.
 
 ## Building the .app icon
 
-`Resources/generate_icon.py` turns a transparent-background/irregular
-`logo.png` into a proper `AppIcon.icns` (center-padded to a square canvas,
-LANCZOS scaling). Replace `logo.png` and re-run `./make_app.sh`.
+Replace `logo.png` and run `./make_app.sh` again. With Pillow installed,
+`Resources/generate_icon.py` centers the logo on a transparent square canvas
+and uses Lanczos scaling to create `Resources/AppIcon.icns`. The fallback uses
+`sips` and works best with a square logo.
 
 ## Contributing / disclaimer
 
 PRs and issues are welcome. This project was reverse-engineered from local
 behavior and may break when Codex updates — please open an issue with the
-error and version. Use at your own risk; automated "继续" will consume usage in
-the normal way within your plan.
+error and version. Use at your own risk. Sending `Continue` automatically counts
+toward your normal plan usage.
 
 ## License
 
