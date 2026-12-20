@@ -41,8 +41,10 @@ final class AppModel: ObservableObject {
             }
         }
     }
-    /// 本 App 是否已获得辅助功能授权（GUI 兜底通道所需；无参检测不弹窗）
-    @Published var accessibilityAuthorized: Bool = false
+    /// macOS checks the running process, even if Settings lists a previous build.
+    @Published private(set) var accessibilityAuthorized: Bool
+    private let checkAccessibility: () -> Bool
+
     /// 5 小时窗口时间线（每次用量重置记录一个点）
     @Published var resetHistory: [UsageResetEvent] = []
 
@@ -55,7 +57,10 @@ final class AppModel: ObservableObject {
     /// 记录上一次是否处于「已到上限」状态，用于恢复检测
     private var wasLimited = false
 
-    init(codexHome: String = AppModel.defaultCodexHome()) {
+    init(codexHome: String = AppModel.defaultCodexHome(),
+         checkAccessibility: @escaping () -> Bool = AppleScriptAutomation.hasAccessibilityPermission) {
+        self.checkAccessibility = checkAccessibility
+        self.accessibilityAuthorized = checkAccessibility()
         self.codexHome = codexHome
         self.manager = AppServerManager(codexHome: codexHome)
         self.reader = SQLiteReader(codexHome: codexHome)
@@ -224,7 +229,7 @@ final class AppModel: ObservableObject {
         refreshPausedThreads()
         // 全部对话列表同样定时刷新，对话标题保持最新（在 Codex 里重命名后自动跟上）
         refreshAllThreads()
-        accessibilityAuthorized = AppleScriptAutomation.hasAccessibilityPermission()
+        refreshAccessibility()
         checkControlSocketUpgrade()
         warnRestartCodexIfNeeded()
         guard let client else { return }
@@ -440,56 +445,31 @@ final class AppModel: ObservableObject {
         appendLog("已在 Codex 中打开对话 \(threadId)", "Opened chat \(threadId) in Codex")
     }
 
-    // MARK: - 辅助功能授权监控（授权后自动重启生效）
+    // MARK: - Accessibility
 
-    private var accessibilityMonitorTimer: Timer?
+    func refreshAccessibility() {
+        let trusted = checkAccessibility()
+        if accessibilityAuthorized != trusted {
+            accessibilityAuthorized = trusted
+        }
+    }
 
-    /// 辅助功能未授权时的通知（不自动弹系统设置，避免反复打扰）
     func notifyNeedAccessibility() {
-        accessibilityAuthorized = AppleScriptAutomation.hasAccessibilityPermission()
+        refreshAccessibility()
+        guard !accessibilityAuthorized else { return }
         let note = NSUserNotification()
         note.title = "CodexReset"
-        note.informativeText = "辅助功能未授权，无法在 Codex 中输入「继续」。请点面板「授权辅助功能」勾选本 App（若勾选过仍提示，请重新勾选一次）。"
+        note.informativeText = L("界面操作需要为当前版本授权辅助功能。请在系统设置中检查当前安装的应用。",
+                                 "GUI fallback needs Accessibility access for this build. Check the installed app in System Settings.")
         NSUserNotificationCenter.default.deliver(note)
     }
 
-    /// 手动打开系统设置引导授权，并轮询检测；一旦授权完成自动重启本 App
-    func openAccessibilitySettings() {
-        guard !AppleScriptAutomation.hasAccessibilityPermission() else {
-            appendLog("辅助功能已授权", "Accessibility granted")
-            return
-        }
-        AppleScriptAutomation.openAccessibilitySettings()
-        appendLog("请在「系统设置 → 隐私与安全性 → 辅助功能」中勾选本 App，授权后会自动重启生效",
-                  "Please check this app in System Settings → Privacy & Security → Accessibility; it will restart automatically once granted")
-        accessibilityMonitorTimer?.invalidate()
-        accessibilityMonitorTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                if AppleScriptAutomation.hasAccessibilityPermission() {
-                    self.accessibilityMonitorTimer?.invalidate()
-                    self.accessibilityMonitorTimer = nil
-                    self.restartAfterAuthorization()
-                }
-            }
-        }
-    }
-
-    /// 授权完成：清理子进程并用 launchctl 重启（由 LaunchAgent 管理）
-    private func restartAfterAuthorization() {
-        appendLog("检测到辅助功能已授权，自动重启生效…", "Accessibility granted detected; restarting to apply…")
-        manager.stopOwnServer()
-        let uid = getuid()
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        proc.arguments = ["kickstart", "-k", "gui/\(uid)/com.codexreset.CodexReset"]
-        do {
-            try proc.run()
-        } catch {
-            appendLog("自动重启失败，请手动重启：\(error)", "Auto-restart failed; please restart manually: \(error)")
-            return
-        }
-        exit(0)
+    func openAccessibilitySettings(open: () -> Void = AppleScriptAutomation.openAccessibilitySettings) {
+        refreshAccessibility()
+        guard !accessibilityAuthorized else { return }
+        open()
+        appendLog("若更新后开关已开启但仍无权限，请在系统设置中移除旧条目并重新添加当前安装的 CodexReset。",
+                  "If access is already on after an update, remove the old entry in System Settings and add the installed copy of CodexReset again.")
     }
 
     // MARK: - 工具
