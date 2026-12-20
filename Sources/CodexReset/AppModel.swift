@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import CryptoKit
 
 /// 一条日志：同时保存中英文，展示时按当前语言渲染（切换语言后旧日志也会跟随切换）
 struct LogEntry {
@@ -20,8 +21,40 @@ final class AppModel: ObservableObject {
     @Published var pausedThreads: [PausedThread] = []
     /// 所有对话（含未暂停），可按项目勾选任意对话参与自动继续
     @Published var allThreads: [PausedThread] = []
-    /// 勾选、需要在恢复后自动继续的对话
-    @Published var selectedThreadIds: Set<String> = []
+    @Published private var selection = ChatSelection()
+    var usageLimitedThreads: [PausedThread] { pausedThreads.filter(\.hasRecoveryMetadata) }
+    var otherPausedThreads: [PausedThread] { pausedThreads.filter { !$0.hasRecoveryMetadata } }
+    var interruptionsCurrent: Bool { selection.current }
+
+    var automaticallySelectLimited: Bool {
+        get { selection.enabled }
+        set {
+            preferences.set(newValue, forKey: "automaticallySelectLimited")
+            selection.enabled = newValue
+            if newValue { refreshPausedThreads() }
+        }
+    }
+
+    func isSelected(_ id: String) -> Bool {
+        selection.isSelected(id)
+    }
+
+    var selectedThreadIds: Set<String> {
+        get { selection.selected }
+        set {
+            let previous = selection.selected
+            setSelected(previous.subtracting(newValue), false)
+            setSelected(newValue.subtracting(previous), true)
+        }
+    }
+
+    func setSelected(_ ids: Set<String>, _ selected: Bool) {
+        guard !ids.isEmpty else { return }
+        selection.set(ids, selected: selected)
+        if selected { sessionPicks.formUnion(ids) } else { sessionPicks.subtract(ids) }
+        preferences.set(selection.dismissed, forKey: selectionKey + ".dismissed")
+        preferences.set(selection.manual.sorted(), forKey: selectionKey)
+    }
     @Published var logLines: [LogEntry] = []
     @Published var autoContinue: Bool {
         didSet { UserDefaults.standard.set(autoContinue, forKey: "autoContinue") }
@@ -46,6 +79,10 @@ final class AppModel: ObservableObject {
     /// 5 小时窗口时间线（每次用量重置记录一个点）
     @Published var resetHistory: [UsageResetEvent] = []
 
+    private let preferences: UserDefaults
+    private let selectionKey: String
+    private var sessionPicks = Set<String>()
+
     let codexHome: String
     let manager: AppServerManager
     private let reader: SQLiteReader
@@ -55,7 +92,10 @@ final class AppModel: ObservableObject {
     /// 记录上一次是否处于「已到上限」状态，用于恢复检测
     private var wasLimited = false
 
-    init(codexHome: String = AppModel.defaultCodexHome()) {
+    init(codexHome: String = AppModel.defaultCodexHome(), preferences: UserDefaults = .standard) {
+        self.preferences = preferences
+        let home = URL(fileURLWithPath: codexHome).standardizedFileURL.resolvingSymlinksInPath().path
+        selectionKey = "selectedThreadIds." + SHA256.hash(data: Data(home.utf8)).map { String(format: "%02x", $0) }.joined()
         self.codexHome = codexHome
         self.manager = AppServerManager(codexHome: codexHome)
         self.reader = SQLiteReader(codexHome: codexHome)
@@ -73,6 +113,9 @@ final class AppModel: ObservableObject {
         engine.onNeedAccessibility = { [weak self] in
             Task { @MainActor in self?.notifyNeedAccessibility() }
         }
+        selection.enabled = preferences.object(forKey: "automaticallySelectLimited") as? Bool ?? true
+        selection.dismissed = preferences.dictionary(forKey: selectionKey + ".dismissed") as? [String: String] ?? [:]
+        selection.manual = Set(preferences.stringArray(forKey: selectionKey) ?? preferences.stringArray(forKey: "selectedThreadIds") ?? [])
         loadResetHistory()
     }
 
@@ -333,9 +376,10 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// 刷新暂停对话列表（不自动勾选；勾选完全由用户控制）
     func refreshPausedThreads() {
-        pausedThreads = reader.usageLimitedThreads()
+        let snapshot = reader.interruptionSnapshot()
+        selection.observe(snapshot)
+        if let snapshot { pausedThreads = snapshot }
     }
 
     /// 刷新「全部对话」列表（面板每次打开时调用）
@@ -344,13 +388,16 @@ final class AppModel: ObservableObject {
     }
 
     /// 所有勾选的对话（暂停 + 全部，按 threadId 去重，保持最新在前）
-    private func selectedTargets() -> [PausedThread] {
+    func selectedTargets(automatic: Bool = false) -> [PausedThread] {
+        // The legacy reset detector cannot verify quota or deduplicate failed turns.
+        // Keep derived checks out of automatic submission until recovery is integrated.
+        let targets = automatic ? sessionPicks.intersection(selection.manual) : selectedThreadIds
         var seen = Set<String>()
         var result: [PausedThread] = []
-        for t in pausedThreads where selectedThreadIds.contains(t.threadId) {
+        for t in pausedThreads where targets.contains(t.threadId) {
             if seen.insert(t.threadId).inserted { result.append(t) }
         }
-        for t in allThreads where selectedThreadIds.contains(t.threadId) {
+        for t in allThreads where targets.contains(t.threadId) {
             if seen.insert(t.threadId).inserted { result.append(t) }
         }
         return result
@@ -378,7 +425,7 @@ final class AppModel: ObservableObject {
     func autoContinueIfNeeded() async {
         guard autoContinue else { return }
         refreshPausedThreads()
-        let targets = selectedTargets()
+        let targets = selectedTargets(automatic: true)
         guard !targets.isEmpty else {
             appendLog("没有勾选的对话，跳过自动继续", "No chats selected; skipping auto-continue")
             return
