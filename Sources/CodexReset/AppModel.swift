@@ -313,10 +313,10 @@ final class AppModel: ObservableObject {
             resetHistory.removeLast(resetHistory.count - 200)
         }
         saveResetHistory()
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm"
-        appendLog("记录用量窗口：\(f.string(from: evt.windowStart)) 开始，下次重置 \(f.string(from: evt.nextResetAt))（用量 \(Int(usedPercent))%）",
-                  "Recorded usage window: start \(f.string(from: evt.windowStart)), next reset \(f.string(from: evt.nextResetAt)) (usage \(Int(usedPercent))%)")
+        let start = ResetTimestamp.text(evt.windowStart)
+        let next = ResetTimestamp.text(evt.nextResetAt)
+        appendLog("记录用量窗口：\(start) 开始，下次重置 \(next)（用量 \(Int(usedPercent))%）",
+                  "Recorded usage window: start \(start), next reset \(next) (usage \(Int(usedPercent))%)")
     }
 
     private func loadResetHistory() {
