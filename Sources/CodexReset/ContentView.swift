@@ -59,13 +59,21 @@ struct ContentView: View {
     /// 概览：暂停对话 + 全部对话（可隐藏）+ 自动继续模块（沉底）
     private var overviewTab: some View {
         VStack(alignment: .leading, spacing: 12) {
-            pausedSection
-            Divider()
-            if showAllThreads {
-                allSection
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    if !model.interruptionsCurrent {
+                        Text(L("无法刷新暂停状态", "Couldn’t refresh paused chats"))
+                            .font(.caption)
+                    }
+                    pausedSection(model.usageLimitedThreads, limited: true)
+                    Divider()
+                    pausedSection(model.otherPausedThreads, limited: false)
+                    if showAllThreads {
+                        Divider()
+                        allSection
+                    }
+                }
             }
-            // 自动继续卡片始终置底
-            Spacer(minLength: 8)
             controlsSection
         }
     }
@@ -264,74 +272,63 @@ struct ContentView: View {
 
     /// 按项目路径分组，保留「最新在前」的原始顺序
     private func groupByProject(_ threads: [PausedThread]) -> [(name: String, threads: [PausedThread])] {
-        var order: [(name: String, threads: [PausedThread])] = []
+        let groups = Dictionary(grouping: threads, by: \.cwd)
         var seen = Set<String>()
-        for paused in threads {
-            let key = paused.cwd
-            if !seen.contains(key) {
-                seen.insert(key)
-                let name = key.isEmpty ? L("未分类", "Uncategorized") : (key as NSString).lastPathComponent
-                order.append((name, threads.filter { $0.cwd == key }))
-            }
+        return threads.compactMap { chat in
+            let key = chat.cwd
+            guard seen.insert(key).inserted else { return nil }
+            let name = key.isEmpty ? L("未分类", "Uncategorized") : (key as NSString).lastPathComponent
+            return (name, groups[key] ?? [])
         }
-        return order
     }
 
-    private var pausedSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(L("暂停的对话（\(model.pausedThreads.count)）", "Paused chats (\(model.pausedThreads.count))"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if !model.pausedThreads.isEmpty {
-                    let pausedIds = Set(model.pausedThreads.map { $0.threadId })
-                    Button(pausedIds.isSubset(of: model.selectedThreadIds)
-                           ? L("取消全选", "Clear all")
-                           : L("全选", "Select all")) {
-                        if pausedIds.isSubset(of: model.selectedThreadIds) {
-                            model.selectedThreadIds.subtract(pausedIds)
-                        } else {
-                            model.selectedThreadIds.formUnion(pausedIds)
-                        }
-                    }
-                    .font(.caption)
-                }
-            }
-            if model.pausedThreads.isEmpty {
-                Text(L("未找到因用量暂停的对话", "No usage-paused chats found"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                // 列头
-                HStack(spacing: 6) {
-                    Text(L("项目", "Project"))
-                        .frame(width: 88, alignment: .leading)
-                    Text(L("对话", "Chat"))
-                    Spacer()
-                    Text(L("恢复时间", "Recovery"))
-                        .frame(width: 74, alignment: .trailing)
-                }
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-                .padding(.horizontal, 18)
+    private func selectionButton(_ chats: [PausedThread]) -> some View {
+        let ids = Set(chats.map(\.threadId))
+        let checked = ids.isSubset(of: model.selectedThreadIds)
+        return Button(checked ? L("取消全选", "Deselect all") : L("全选", "Select all")) {
+            model.setSelected(ids, !checked)
+        }
+        .font(.caption)
+    }
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(groupByProject(model.pausedThreads).enumerated()), id: \.offset) { _, group in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(group.name)
-                                    .font(.caption)
-                                    .fontWeight(.semibold)
-                                    .foregroundStyle(.secondary)
-                                ForEach(group.threads, id: \.threadId) { paused in
-                                    threadRow(paused, showRecovery: true)
-                                }
-                            }
-                        }
-                    }
+    private func pausedSection(_ chats: [PausedThread], limited: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                if limited {
+                    Label(L("用量受限的对话（\(chats.count)）", "Usage-limited chats (\(chats.count))"),
+                          systemImage: "pause.circle.fill")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(highlightOrange)
+                } else {
+                    Text(L("其他暂停的对话（\(chats.count)）", "Other paused chats (\(chats.count))"))
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
                 }
-                .frame(maxHeight: 160)
+                Spacer()
+                if !chats.isEmpty { selectionButton(chats) }
+            }
+            if limited && chats.isEmpty && model.interruptionsCurrent {
+                Text(L("没有因用量限制中断的对话", "No chats interrupted by a usage limit"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if !chats.isEmpty {
+                Text(limited ? L("右侧为中断时的恢复提示", "Recovery hint at failure shown on the right")
+                     : L("无法确认自动选择所需的信息", "Missing details for automatic selection"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                threadGroups(chats, showRecovery: true)
+            }
+        }
+    }
+
+    private func threadGroups(_ chats: [PausedThread], showRecovery: Bool) -> some View {
+        ForEach(Array(groupByProject(chats).enumerated()), id: \.offset) { _, group in
+            Text(group.name)
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+            ForEach(group.threads, id: \.threadId) { chat in
+                threadRow(chat, showRecovery: showRecovery)
             }
         }
     }
@@ -364,51 +361,20 @@ struct ContentView: View {
                 Spacer()
 
                 if allExpanded, !model.allThreads.isEmpty {
-                    let allIds = Set(model.allThreads.map { $0.threadId })
-                    Button(allIds.isSubset(of: model.selectedThreadIds)
-                           ? L("取消全选", "Clear all")
-                           : L("全选", "Select all")) {
-                        if allIds.isSubset(of: model.selectedThreadIds) {
-                            model.selectedThreadIds.subtract(allIds)
-                        } else {
-                            model.selectedThreadIds.formUnion(allIds)
-                        }
-                    }
-                    .font(.caption)
+                    selectionButton(model.allThreads)
                 }
             }
 
             if allExpanded {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(groupByProject(model.allThreads).enumerated()), id: \.offset) { _, group in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(group.name)
-                                    .font(.caption)
-                                    .fontWeight(.semibold)
-                                    .foregroundStyle(.secondary)
-                                ForEach(group.threads, id: \.threadId) { thread in
-                                    threadRow(thread, showRecovery: false)
-                                }
-                            }
-                        }
-                    }
-                }
-                .frame(maxHeight: 200)
+                threadGroups(model.allThreads, showRecovery: false)
             }
         }
     }
 
     private func threadRow(_ paused: PausedThread, showRecovery: Bool) -> some View {
         Toggle(isOn: Binding(
-            get: { model.selectedThreadIds.contains(paused.threadId) },
-            set: { on in
-                if on {
-                    model.selectedThreadIds.insert(paused.threadId)
-                } else {
-                    model.selectedThreadIds.remove(paused.threadId)
-                }
-            }
+            get: { model.isSelected(paused.threadId) },
+            set: { model.setSelected([paused.threadId], $0) }
         )) {
             HStack(spacing: 6) {
                 Text("–")
@@ -470,8 +436,8 @@ struct ContentView: View {
                     Text(L("用量恢复后自动继续", "Auto-continue after usage resets"))
                         .font(.subheadline)
                         .fontWeight(.semibold)
-                    Text(L("用量窗口重置后，自动把指令发送到已勾选的对话",
-                           "When the usage window resets, the command is sent to all selected chats automatically."))
+                    Text(L("用量窗口重置后，仅自动继续本次运行中手动勾选的对话",
+                           "After a reset, only chats checked manually in this session resume automatically."))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }

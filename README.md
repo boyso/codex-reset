@@ -40,9 +40,14 @@ several agents/projects at once, that's a lot of babysitting.
 - **Menu-bar status** — live 5h / 1w usage bars, next-reset countdown, plan
   type and credit balance at a glance.
 - **Auto-resume** — when the 5h window resets, CodexReset automatically sends
-  "继续" to the conversations you've checked. Nothing is pre-selected: tick the
-  paused conversations you care about (or hit "select all"), or add any other
-  conversation from the full list.
+  "继续" to conversations manually checked in this session.
+- **Usage-limited chats** — Overview shows unresolved interruptions first.
+  Settings → Automatically select usage-limited chats defaults to on. Existing
+  saved selections remain manual. Deselecting a row or a section opts out for
+  that failed turn across refreshes and restarts. A new interruption may be
+  selected again. Turning the preference off removes only automatic checks.
+  Continue Now uses the checked rows. Until the recovery checks in #9 land,
+  automatic submission excludes derived checks and restored selections.
 - **Browse all conversations** — every project and its conversations are listed
   (grouped by project, archived and sub-agent threads filtered out). Check any
   conversation, even one that isn't paused yet, to have it resumed too.

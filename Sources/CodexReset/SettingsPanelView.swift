@@ -48,6 +48,21 @@ struct SettingsPanelView: View {
             Divider()
                 .overlay(Color.black.opacity(0.05))
 
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle(L("自动选择用量受限的对话", "Automatically select usage-limited chats"),
+                       isOn: $model.automaticallySelectLimited)
+                    .font(.subheadline)
+                    .toggleStyle(.switch)
+                Text(L("可单独取消勾选。当前版本仅自动继续本次运行中手动勾选的对话。",
+                       "You can deselect individual chats. Auto-continue currently requires a manual selection in this session."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .environment(\.colorScheme, .light)
+
+            Divider()
+
             // 语言
             HStack(spacing: 10) {
                 Text(L("语言", "Language"))
