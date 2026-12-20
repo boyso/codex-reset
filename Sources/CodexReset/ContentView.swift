@@ -134,9 +134,7 @@ struct ContentView: View {
     }
 
     private func timeText(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm"
-        return f.string(from: date)
+        ResetTimestamp.text(date)
     }
 
     /// 底部：辅助功能状态（左）+ 退出（右）
@@ -248,16 +246,17 @@ struct ContentView: View {
             Text(resetText(window))
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .frame(width: 92, alignment: .trailing)
+                .lineLimit(2)
+                .multilineTextAlignment(.trailing)
+                .minimumScaleFactor(0.85)
+                .frame(width: 114, alignment: .trailing)
         }
     }
 
     private func resetText(_ window: RateLimitWindow?) -> String {
         guard let resetsAt = window?.resetsAt else { return "--" }
         let date = Date(timeIntervalSince1970: Double(resetsAt))
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm"
-        return f.string(from: date)
+        return timeText(date)
     }
 
     // MARK: - 暂停对话（按项目分组）
