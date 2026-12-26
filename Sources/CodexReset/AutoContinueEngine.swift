@@ -5,40 +5,10 @@ import ApplicationServices
 /// GUI 自动化回退（Path B）：先用深链打开 Codex 对应对话，再粘贴「继续」并回车。
 /// 依赖辅助功能权限（System Events）。
 struct AppleScriptAutomation {
+    /// Exact conversation and draft identity cannot be verified with coordinate clicks.
+    /// Keep GUI submission unavailable until a supported targeting adapter can prove both.
     static func sendContinue(threadId: String, command: String) throws {
-        let escaped = command
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        // 1) 深链打开/切换到对应对话，并等待界面加载（大对话可能需要一点时间）
-        if let url = URL(string: "codex://threads/\(threadId)") {
-            NSWorkspace.shared.open(url)
-        }
-        Thread.sleep(forTimeInterval: 3.0)
-        // 2) 激活 Codex（进程名为 ChatGPT）→ 点击输入框确保焦点 → 粘贴「继续」→ Cmd+Enter 发送
-        //    关键：必须先点击输入框，否则 keystroke v 会粘贴到当前焦点（可能是对话列表）而静默失效
-        let script = """
-        set the clipboard to "\(escaped)"
-        tell application id "com.openai.codex" to activate
-        delay 2.0
-        tell application "System Events"
-            tell process "ChatGPT"
-                set frontmost to true
-                try
-                    set win to front window
-                    set p to position of win
-                    set s to size of win
-                    set cx to (item 1 of p) + (item 1 of s) / 2
-                    set cy to (item 2 of p) + (item 2 of s) - 55
-                    click at {cx, cy}
-                end try
-            end tell
-            delay 0.6
-            keystroke "v" using command down
-            delay 0.5
-            key code 36 using command down
-        end tell
-        """
-        try runAppleScript(script)
+        throw JSONRPCError(code: -1, message: "GUI targeting cannot be verified; open the conversation and continue manually", data: nil)
     }
 
     static func activateApp() throws {
@@ -76,148 +46,223 @@ struct AppleScriptAutomation {
     }
 }
 
-/// 自动继续引擎：
-/// - Path A（首选）：连接桌面 app 的 app-server（remote_control），thread/resume + turn/start("继续")
-/// - Path A 失效（无 socket / active writer / 未初始化）：回退 Path B（AppleScript GUI 自动化）
+/// Submission outcomes describe delivery, not whether the resumed task finished.
+/// GUI submission remains blocked when exact targeting cannot be independently verified.
+@MainActor
 final class AutoContinueEngine {
     let codexHome: String
-    /// 已处理过的线程，避免重复继续
-    private var handledThreads: Set<String> = []
-
     var onLog: ((String, String) -> Void)?
-    /// 需要重启 Codex 以启用 remote_control 时的回调（用于弹通知引导）
-    var onNeedRestartCodex: (() -> Void)?
-    /// 需要用户在系统设置授权辅助功能时的回调（不自动弹设置，由 UI 引导）
-    var onNeedAccessibility: (() -> Void)?
-    /// 最近一次继续失败的原因
-    private(set) var lastFailureReason: String?
+    private(set) var activeTurns: [String: String] = [:]
+    private var uncertainTurns: [String: String] = [:]
+    private var completedTurns: Set<String> = []
+    private var busyThreads: Set<String> = []
+    var hasOutstandingTurns: Bool { !activeTurns.isEmpty || !uncertainTurns.isEmpty }
 
-    init(codexHome: String) {
-        self.codexHome = codexHome
+    init(codexHome: String) { self.codexHome = codexHome }
+
+    static func accountId(from response: [String: Any]) -> String? {
+        guard let account = response["account"] as? [String: Any], account["type"] as? String == "chatgpt",
+              let routing = response["workspaceRouting"] as? [String: Any],
+              let id = routing["chatgptAccountId"] as? String, !id.isEmpty else { return nil }
+        return id
     }
 
-    func alreadyHandled(_ threadId: String) -> Bool {
-        handledThreads.contains(threadId)
+    static func userId(from response: [String: Any]) -> String? {
+        guard let id = response["userId"] as? String, !id.isEmpty else { return nil }
+        return id
     }
 
-    /// 继续指定线程。返回是否成功。
-    /// - Parameters:
-    ///   - client: 当前已连接的 app-server 客户端（可能是桌面 control 或独立实例）
-    ///   - threadId: 目标线程
-    ///   - command: 注入的指令（默认「继续」）
-    ///   - fallbackToGUI: 是否允许回退 GUI 自动化
-    func continueThread(client: AppServerClient?, threadId: String, command: String, fallbackToGUI: Bool) async -> Bool {
-        var lastError = "无可用连接"
-        lastFailureReason = nil
-
-        // Path A1: 使用当前 app-server 客户端（优先桌面 control socket）
-        if let client {
-            if await tryContinueViaAppServer(client: client, threadId: threadId, command: command) {
-                handledThreads.insert(threadId)
-                return true
-            } else {
-                lastError = "app-server 通道失败"
-            }
-        }
-
-        // Path A2: 尝试连接桌面 control socket（可能上次未连上）
-        let manager = AppServerManager(codexHome: codexHome)
-        if let desktopClient = try? manager.connectToDesktopControl() {
-            do {
-                try await desktopClient.initialize()
-                if await tryContinueViaAppServer(client: desktopClient, threadId: threadId, command: command) {
-                    handledThreads.insert(threadId)
-                    return true
-                }
-                lastError = "桌面 app-server 通道失败"
-            } catch {
-                lastError = "桌面 app-server 初始化失败: \(error)"
-            }
-        }
-
-        // Path B: GUI 自动化回退
-        if fallbackToGUI {
-            if AppleScriptAutomation.hasAccessibilityPermission() {
-                do {
-                    try AppleScriptAutomation.sendContinue(threadId: threadId, command: command)
-                    onLog?("已通过 GUI 自动化发送「\(command)」（深链打开对话并粘贴）",
-                           "Sent \"\(command)\" via GUI automation (deep-linked into the chat and pasted)")
-                    handledThreads.insert(threadId)
-                    return true
-                } catch {
-                    lastError = "GUI 自动化失败: \(error)"
-                }
-            } else {
-                let config = CodexConfig.load(codexHome: codexHome)
-                if config.remoteControlEnabled {
-                    // remote_control 已启用但 Codex 未重启（control socket 未出现）→ 引导重启 Codex
-                    lastError = "辅助功能授权未生效，且 remote_control 已启用但 Codex 未重启。请重启 Codex 桌面 app，之后将走官方协议通道（无需辅助功能权限）；若仍要使用辅助功能，请在系统设置重新勾选授权（注意：重新打包会改变签名导致授权失效）"
-                    onNeedRestartCodex?()
-                } else {
-                    lastError = "辅助功能未授权，无法在 Codex 中输入。请在面板「辅助功能」状态点「授权」勾选本 App（若勾选过仍提示，请重新勾选一次）"
-                    onNeedAccessibility?()
-                }
-            }
-        }
-
-        lastFailureReason = lastError
-        if let err = lastAttemptError {
-            lastFailureReason = "\(lastError)（\(err)）"
-        }
-        onLog?("继续失败：\(lastFailureReason ?? lastError)", "Continue failed: \(lastFailureReason ?? lastError)")
-        return false
+    static func quotaAllowsRecovery(_ response: [String: Any], now: Date = Date()) -> Bool {
+        guard let data = try? JSONSerialization.data(withJSONObject: response),
+              let snapshot = try? JSONDecoder().decode(AccountRateLimits.self, from: data) else { return false }
+        return quotaAllowsRecovery(snapshot, now: now)
     }
 
-    private func tryContinueViaAppServer(client: AppServerClient, threadId: String, command: String) async -> Bool {
+    static func quotaAllowsRecovery(_ snapshot: AccountRateLimits, now: Date = Date()) -> Bool {
+        // Use protocol fields directly so recovery does not depend on a particular
+        // quota presentation. Any additional reported block conservatively defers.
+        let buckets = [snapshot.rateLimits] + Array((snapshot.rateLimitsByLimitId ?? [:]).values)
+        return buckets.allSatisfy { bucket in
+            let windows = [bucket.primary, bucket.secondary].compactMap { $0 }
+            return !windows.isEmpty && windows.allSatisfy {
+                (0..<100).contains($0.usedPercent) && ($0.windowDurationMins.map { $0 > 0 } ?? true) &&
+                ($0.resetsAt.map { Double($0) > now.timeIntervalSince1970 } ?? true)
+            } && bucket.spendControlReached != true &&
+            (bucket.rateLimitReachedType == nil || bucket.rateLimitReachedType == "none")
+        }
+    }
+
+    func submit(client: AppServerRPC?, candidate: RecoveryCandidate, command: String, accountId: String, userId: String,
+                manual: Bool = false, allowed: @escaping () -> Bool) async -> RecoveryOutcome {
+        guard let client else {
+            log("协议连接不可用；GUI 目标无法验证", "Protocol unavailable; GUI targeting cannot be verified")
+            return .notDelivered(retryable: true)
+        }
+        let id = candidate.episode.threadId
+        guard busyThreads.insert(id).inserted else { return .deferred }
+        defer { busyThreads.remove(id) }
+        let generation = client.submissionGeneration
+        var loaded = false
         do {
-            // 1) resume 加载线程
-            _ = try await client.request("thread/resume", params: ["threadId": threadId])
-            onLog?("已 resume 线程 \(threadId)", "Resumed thread \(threadId)")
-            // 2) 开启新轮次
-            let result = try await client.requestDecoded("turn/start", params: [
-                "threadId": threadId,
-                "input": [["type": "text", "text": command]]
-            ], as: TurnStartResult.self)
-            onLog?("turn/start 成功，turn 状态: \(result.turn.status)",
-                   "turn/start succeeded, turn status: \(result.turn.status)")
-            // 3) 后台监控 turn 完成，完成后释放线程写锁（否则 Codex 桌面 app 无法打开该对话）
-            let turnId = result.turn.id
-            Task {
-                await Self.waitTurnCompletion(client: client, threadId: threadId, turnId: turnId)
-                try? await client.request("thread/unsubscribe", params: ["threadId": threadId])
-                onLog?("线程 \(threadId) 的 turn 已结束，已释放线程（Codex 可重新打开该对话）",
-                       "Turn ended for thread \(threadId); thread released (Codex can reopen it)")
+            guard allowed() else { return .deferred }
+            let read = try await client.call("thread/read", ["threadId": id])
+            guard let thread = read["thread"] as? [String: Any], matches(thread, candidate),
+                  let status = thread["status"] as? [String: Any],
+                  ["idle", "notLoaded"].contains(status["type"] as? String ?? "") else {
+                log("对话身份或空闲状态未确认", "Thread identity or idle state is unverified")
+                return .notDelivered(retryable: false)
             }
-            return true
+            guard allowed() else { return .deferred }
+            loaded = true
+            let resumed = try await client.call("thread/resume", ["threadId": id])
+            guard let thread = resumed["thread"] as? [String: Any], matches(thread, candidate),
+                  (thread["status"] as? [String: Any])?["type"] as? String == "idle",
+                  thread["canAcceptDirectInput"] as? Bool == true else {
+                await release(client, id)
+                log("协议不支持安全的对话输入", "Protocol cannot confirm safe direct input")
+                return .notDelivered(retryable: false)
+            }
+            guard try await latestMatches(client, candidate, manual: manual) else {
+                await release(client, id)
+                log("中断已被后续轮次取代或状态未知", "Interruption superseded or turn state unverified")
+                return .notDelivered(retryable: false)
+            }
+            let account = try await client.call("account/read")
+            guard Self.accountId(from: account) == accountId, Self.userId(from: account) == userId else {
+                await release(client, id)
+                log("账户或用户身份已变化或未确认", "Account or user identity changed or is unverified; recovery deferred")
+                return .deferred
+            }
+            let quota = try await client.call("account/rateLimits/read")
+            guard Self.quotaAllowsRecovery(quota), allowed() else {
+                await release(client, id)
+                return .deferred
+            }
+            // Re-read runtime state after asynchronous account/quota reads. Do not
+            // steer an active turn or alter stored permissions, cwd or worktree.
+            let finalRead = try await client.call("thread/read", ["threadId": id])
+            guard let finalThread = finalRead["thread"] as? [String: Any], matches(finalThread, candidate),
+                  (finalThread["status"] as? [String: Any])?["type"] as? String == "idle",
+                  finalThread["canAcceptDirectInput"] as? Bool == true,
+                  try await latestMatches(client, candidate, manual: manual), allowed() else {
+                await release(client, id)
+                return .deferred
+            }
+        } catch is AppServerSubmissionCancelled {
+            if loaded { await release(client, id) }
+            return .deferred
         } catch {
-            // 降噪：A 通道失败是预期（如 active writer），不输出「失败」日志，
-            // 由 continueThread 记录 lastError；若 B 兜底成功则整体视为成功
-            lastAttemptError = error
-            // 失败时释放可能残留的 writer 锁
-            try? await client.request("thread/unsubscribe", params: ["threadId": threadId])
-            return false
+            if loaded { await release(client, id) }
+            log("提交前协议检查失败；未发送指令", "Protocol preflight failed; no command submitted")
+            return .notDelivered(retryable: !(error is JSONRPCError))
         }
-    }
 
-    /// 最近一次 A 通道失败的具体原因（供排查；不直接打日志）
-    private var lastAttemptError: Error?
-
-    /// 轮询 turn 状态，直到非 inProgress/queued（completed/failed/interrupted）
-    private static func waitTurnCompletion(client: AppServerClient, threadId: String, turnId: String) async {
-        let deadline = Date().addingTimeInterval(6 * 3600) // 最多 6 小时
-        while Date() < deadline {
-            do {
-                let dict = try await client.request("thread/turns/list", params: ["threadId": threadId])
-                if let data = dict["data"] as? [[String: Any]],
-                   let turn = data.first(where: { ($0["id"] as? String) == turnId }),
-                   let status = turn["status"] as? String,
-                   status != "inProgress", status != "queued", status != "pending" {
-                    return
-                }
-            } catch {
-                return
+        guard allowed(), generation == client.submissionGeneration else { await release(client, id); return .deferred }
+        uncertainTurns[id] = candidate.episode.failedTurnId
+        do {
+            let result = try await client.startTurn(params: ["threadId": id, "input": [["type": "text", "text": command]]], generation: generation)
+            guard let turn = result["turn"] as? [String: Any], let turnId = turn["id"] as? String,
+                  !turnId.isEmpty, turnId != candidate.episode.failedTurnId,
+                  let status = turn["status"] as? String,
+                  ["inProgress", "completed", "failed", "interrupted"].contains(status) else {
+                log("提交结果未知；不会自动重发", "Submission outcome uncertain; automatic resend blocked")
+                return .uncertain
             }
-            try? await Task.sleep(nanoseconds: 10_000_000_000) // 每 10 秒查一次
+            uncertainTurns.removeValue(forKey: id)
+            if status == "inProgress" && !completedTurns.contains(turnId) { activeTurns[id] = turnId }
+            else { await release(client, id) }
+            log("已确认接受新的轮次", "New turn acceptance confirmed")
+            return .accepted(turnId: turnId)
+        } catch is AppServerSubmissionCancelled {
+            uncertainTurns.removeValue(forKey: id)
+            await release(client, id)
+            return .deferred
+        } catch let error as JSONRPCError where [-32600, -32601, -32602].contains(error.code) {
+            uncertainTurns.removeValue(forKey: id)
+            await release(client, id)
+            log("协议拒绝提交；请检查版本兼容性", "Protocol rejected submission; check version compatibility")
+            return .notDelivered(retryable: false)
+        } catch {
+            // No alternate transport after a possibly delivered submission. Leave
+            // ownership intact until a completion notification or shutdown.
+            log("提交结果未知；请检查原对话，禁止盲目重试", "Submission outcome uncertain; inspect the original chat before any retry")
+            return .uncertain
         }
     }
+
+    func observe(method: String, params: [String: Any], client: AppServerRPC) async {
+        guard method == "turn/completed", let id = params["threadId"] as? String,
+              let turn = params["turn"] as? [String: Any], let turnId = turn["id"] as? String else { return }
+        if busyThreads.contains(id) {
+            completedTurns.insert(turnId)
+            if completedTurns.count > 500 { completedTurns = [turnId] }
+            return
+        }
+        if activeTurns[id] == turnId {
+            busyThreads.insert(id)
+            defer { busyThreads.remove(id) }
+            completedTurns.insert(turnId)
+            if completedTurns.count > 500 { completedTurns = [turnId] }
+            activeTurns.removeValue(forKey: id)
+            await release(client, id)
+            log("继续轮次已结束", "Resumed turn ended")
+        } else if uncertainTurns[id] != nil {
+            // A delayed notification is not proof that this submission completed.
+            await reconcileOutstanding(client: client)
+        }
+    }
+
+    /// Reuses the existing usage refresh cadence; no independent polling loop.
+    func reconcileOutstanding(client: AppServerRPC) async {
+        for (id, accepted) in activeTurns {
+            guard busyThreads.insert(id).inserted else { continue }
+            defer { busyThreads.remove(id) }
+            guard let response = try? await client.call("thread/turns/list", ["threadId": id, "limit": 100, "sortDirection": "desc"]),
+                  let turns = response["data"] as? [[String: Any]],
+                  let turn = turns.first(where: { $0["id"] as? String == accepted }),
+                  let status = turn["status"] as? String, ["completed", "failed", "interrupted"].contains(status),
+                  activeTurns[id] == accepted else { continue }
+            activeTurns.removeValue(forKey: id)
+            await release(client, id)
+            log("已核对继续轮次结束", "Reconciled resumed turn completion")
+        }
+        // A changed latest turn establishes supersession, not attribution to our
+        // command. Keep the durable episode uncertain and never automatically resend.
+        for (id, failed) in uncertainTurns {
+            guard busyThreads.insert(id).inserted else { continue }
+            defer { busyThreads.remove(id) }
+            guard let response = try? await client.call("thread/turns/list", ["threadId": id, "limit": 1, "sortDirection": "desc"]),
+                  let latest = (response["data"] as? [[String: Any]])?.first,
+                  let turnId = latest["id"] as? String, turnId != failed,
+                  let status = latest["status"] as? String, ["completed", "failed", "interrupted"].contains(status),
+                  uncertainTurns[id] == failed else { continue }
+            completedTurns.insert(turnId)
+            if completedTurns.count > 500 { completedTurns = [turnId] }
+            uncertainTurns.removeValue(forKey: id)
+            await release(client, id)
+            log("已观察到后续轮次；未知提交仍需手动核对", "Observed a subsequent turn; uncertain submission still requires manual inspection")
+        }
+    }
+
+    private func latestMatches(_ client: AppServerRPC, _ candidate: RecoveryCandidate, manual: Bool) async throws -> Bool {
+        let response = try await client.call("thread/turns/list", ["threadId": candidate.episode.threadId, "limit": 1, "sortDirection": "desc"])
+        guard let latest = (response["data"] as? [[String: Any]])?.first,
+              latest["id"] as? String == candidate.episode.failedTurnId,
+              let status = latest["status"] as? String else { return false }
+        return (manual && ["completed", "failed", "interrupted"].contains(status)) ||
+            (status == "failed" && (latest["error"] as? [String: Any])?["codexErrorInfo"] as? String == "usageLimitExceeded")
+    }
+
+    private func matches(_ thread: [String: Any], _ candidate: RecoveryCandidate) -> Bool {
+        thread["id"] as? String == candidate.episode.threadId && thread["cwd"] as? String == candidate.cwd &&
+        thread["modelProvider"] as? String == "openai" && (thread["parentThreadId"] == nil || thread["parentThreadId"] is NSNull) &&
+        (thread["attachedToThreadId"] == nil || thread["attachedToThreadId"] is NSNull)
+    }
+
+    private func release(_ client: AppServerRPC, _ id: String) async {
+        let cleanup = Task { _ = try? await client.call("thread/unsubscribe", ["threadId": id]) }
+        await cleanup.value
+    }
+
+    private func log(_ zh: String, _ en: String) { onLog?(zh, en) }
 }

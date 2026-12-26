@@ -2,7 +2,7 @@ import Foundation
 
 /// 极简 WebSocket 客户端：支持 TCP (ws://host:port) 与 Unix domain socket 两种传输，
 /// 用于连接 Codex app-server（协议：HTTP Upgrade 握手 + WebSocket 帧承载 JSON-RPC）。
-final class WebSocketClient {
+final class WebSocketClient: RPCTextTransport {
     enum Transport {
         case tcp(host: String, port: UInt16)
         case unix(path: String)
@@ -24,7 +24,7 @@ final class WebSocketClient {
     /// 收到文本消息回调
     var onText: ((String) -> Void)?
     /// 连接关闭回调
-    var onClose: ((Error?) -> Void)?
+    var onClose: ((Swift.Error?) -> Void)?
 
     init(transport: Transport) {
         self.transport = transport
@@ -40,7 +40,15 @@ final class WebSocketClient {
             newFd = try Self.openUnix(path: path)
         }
         fd = newFd
-        try performHandshake()
+        var suppressPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &suppressPipe, socklen_t(MemoryLayout<Int32>.size))
+        var timeout = timeval(tv_sec: 20, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var writeTimeout = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &writeTimeout, socklen_t(MemoryLayout<timeval>.size))
+        do { try performHandshake() } catch { close(); throw error }
+        timeout = timeval(tv_sec: 0, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         let thread = Thread { [weak self] in self?.readLoop() }
         thread.name = "ws-read"
         thread.start()
@@ -48,30 +56,25 @@ final class WebSocketClient {
     }
 
     func sendText(_ text: String) throws {
-        guard fd >= 0 else { throw Error.notConnected }
-        let payload = Array(text.utf8)
-        let frame = Self.makeMaskedFrame(payload: payload, opcode: 0x1)
+        let frame = Self.makeMaskedFrame(payload: Array(text.utf8), opcode: 0x1)
         writeLock.lock()
         defer { writeLock.unlock() }
+        guard fd >= 0, !isClosed else { throw Error.notConnected }
         try frame.withUnsafeBytes { buf in
             try Self.writeAll(fd, buf.bindMemory(to: UInt8.self).baseAddress!, buf.count)
         }
     }
 
     func close() {
-        guard !isClosed else { return }
+        writeLock.lock()
+        guard !isClosed else { writeLock.unlock(); return }
         isClosed = true
         if fd >= 0 {
-            if let frame = try? Self.makeMaskedFrame(payload: [], opcode: 0x8) {
-                writeLock.lock()
-                _ = frame.withUnsafeBytes { buf in
-                    try? Self.writeAll(fd, buf.bindMemory(to: UInt8.self).baseAddress!, buf.count)
-                }
-                writeLock.unlock()
-            }
+            shutdown(fd, SHUT_RDWR)
             Darwin.close(fd)
             fd = -1
         }
+        writeLock.unlock()
         onClose?(nil)
     }
 
@@ -95,6 +98,7 @@ final class WebSocketClient {
             let n = read(fd, &byte, 1)
             if n <= 0 { throw Error.handshakeFailed("handshake 期间连接关闭") }
             buffer.append(byte)
+            guard buffer.count < 65536 else { throw Error.handshakeFailed("Oversized handshake") }
         }
         guard let header = String(data: buffer, encoding: .utf8),
               header.hasPrefix("HTTP/1.1 101") else {
@@ -105,9 +109,13 @@ final class WebSocketClient {
     // MARK: - 读取循环
 
     private func readLoop() {
-        while !isClosed {
+        while true {
+            writeLock.lock()
+            let socket = isClosed ? -1 : fd
+            writeLock.unlock()
+            guard socket >= 0 else { return }
             do {
-                let (opcode, payload) = try Self.readFrame(fd)
+                let (opcode, payload) = try Self.readFrame(socket)
                 switch opcode {
                 case 0x1: // text
                     if let text = String(data: Data(payload), encoding: .utf8) {
@@ -189,9 +197,11 @@ final class WebSocketClient {
 
     private static func writeAll(_ fd: Int32, _ buf: UnsafePointer<UInt8>, _ len: Int) throws {
         var offset = 0
+        let deadline = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
         while offset < len {
+            guard DispatchTime.now().uptimeNanoseconds < deadline else { throw Error.closed }
             let n = write(fd, buf + offset, len - offset)
-            if n < 0 {
+            if n <= 0 {
                 if errno == EINTR { continue }
                 throw Error.closed
             }
@@ -230,8 +240,10 @@ final class WebSocketClient {
             let ext = try readExact(fd, 8)
             var v: UInt64 = 0
             for b in ext { v = (v << 8) | UInt64(b) }
+            guard v <= 16 * 1024 * 1024 else { throw Error.closed }
             len = Int(v)
         }
+        guard len <= 16 * 1024 * 1024 else { throw Error.closed }
         var mask: [UInt8] = []
         if masked { mask = try readExact(fd, 4) }
         let payload = try readExact(fd, len)
