@@ -53,8 +53,8 @@ struct SettingsPanelView: View {
                        isOn: $model.automaticallySelectLimited)
                     .font(.subheadline)
                     .toggleStyle(.switch)
-                Text(L("可单独取消勾选。当前版本仅自动继续本次运行中手动勾选的对话。",
-                       "You can deselect individual chats. Auto-continue currently requires a manual selection in this session."))
+                Text(L("可单独取消勾选。取消勾选仅对本次中断有效。",
+                       "Deselect a chat to skip this interruption, even after restarting."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

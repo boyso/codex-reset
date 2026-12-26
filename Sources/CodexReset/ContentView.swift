@@ -436,8 +436,8 @@ struct ContentView: View {
                     Text(L("用量恢复后自动继续", "Auto-continue after usage resets"))
                         .font(.subheadline)
                         .fontWeight(.semibold)
-                    Text(L("用量窗口重置后，仅自动继续本次运行中手动勾选的对话",
-                           "After a reset, only chats checked manually in this session resume automatically."))
+                    Text(L("配额确认可用后，仅恢复已勾选且最新轮次因用量失败的对话",
+                           "After quota is confirmed available, resume selected chats whose latest turn failed at the usage limit."))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }

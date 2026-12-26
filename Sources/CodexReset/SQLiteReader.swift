@@ -27,18 +27,24 @@ final class SQLiteReader {
     private var threadHistoryPath: String { codexHome + "/thread_history_1.sqlite" }
     private var stateDbPath: String { codexHome + "/state_5.sqlite" }
 
+    // Use the same ordering rule when listing and immediately before sending.
+    // A tied or unknown ordinal cannot identify the latest turn safely.
+    private static let uniqueLatestTurn = """
+        typeof(t.rollout_ordinal) = 'integer'
+              AND t.rollout_ordinal >= 0 AND NOT EXISTS (
+                SELECT 1 FROM thread_turns newer WHERE newer.thread_id = t.thread_id
+                AND newer.rowid != t.rowid
+                AND (typeof(newer.rollout_ordinal) != 'integer' OR newer.rollout_ordinal >= t.rollout_ordinal)
+              )
+        """
+
     /// Only the latest rollout turn may establish an unresolved interruption.
     /// Turn identifiers are opaque; rollout order, not lexical UUID order, is authoritative.
     func interruptionSnapshot() -> [PausedThread]? {
         guard let rows = queryRows(path: threadHistoryPath, sql: """
             SELECT t.thread_id, t.turn_id, t.error_json, t.started_at
             FROM thread_turns t
-            WHERE t.status = 'failed' AND typeof(t.rollout_ordinal) = 'integer'
-              AND t.rollout_ordinal >= 0 AND NOT EXISTS (
-                SELECT 1 FROM thread_turns newer WHERE newer.thread_id = t.thread_id
-                AND newer.rowid != t.rowid
-                AND (typeof(newer.rollout_ordinal) != 'integer' OR newer.rollout_ordinal >= t.rollout_ordinal)
-              )
+            WHERE t.status = 'failed' AND \(Self.uniqueLatestTurn)
             ORDER BY t.started_at DESC
             """) else { return nil }
         let failures = rows.compactMap { row -> (id: String, turn: String, error: String, time: Int)? in
@@ -59,6 +65,27 @@ final class SQLiteReader {
                                 failedAt: failure.time, failedTurnId: failure.turn,
                                 hasRecoveryMetadata: state.hasRecoveryMetadata)
         }
+    }
+
+    /// Missing ownership/schema information is not permission to resume.
+    func recoveryCandidate(threadId: String, accountId: String, userId: String, context: String, manual: Bool = false) -> RecoveryCandidate? {
+        guard let state = queryRow(path: stateDbPath, sql: """
+            SELECT cwd, archived, source, model_provider, creator_account_id, attached_thread_parent_id, creator_user_id
+            FROM threads WHERE id = ?
+            """, args: [threadId]),
+              let cwd = state[0] as? String, !cwd.isEmpty, state[1] as? Int == 0,
+              let source = state[2] as? String, !source.contains("subagent"),
+              state[3] as? String == "openai", state[4] as? String == accountId, state[5] == nil, state[6] as? String == userId,
+              let turn = queryRow(path: threadHistoryPath, sql: """
+                SELECT turn_id, status, error_json FROM thread_turns t
+                WHERE t.thread_id = ? AND \(Self.uniqueLatestTurn)
+                """, args: [threadId]), let turnId = turn[0] as? String,
+              let status = turn[1] as? String else { return nil }
+        let error = (turn[2] as? String)?.data(using: .utf8)
+        let json = error.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let interrupted = status == "failed" && json?["codexErrorInfo"] as? String == "usageLimitExceeded"
+        guard interrupted || (manual && ["completed", "failed", "interrupted"].contains(status)) else { return nil }
+        return RecoveryCandidate(episode: RecoveryEpisode(context: context, threadId: threadId, failedTurnId: turnId), cwd: cwd)
     }
 
     /// 列出所有对话（含未暂停的），按项目分组用；过滤归档与子代理线程，最新在前

@@ -39,18 +39,18 @@ several agents/projects at once, that's a lot of babysitting.
 
 - **Menu-bar status** — live 5h / 1w usage bars, next-reset countdown, plan
   type and credit balance at a glance.
-- **Auto-resume** — when the 5h window resets, CodexReset automatically sends
-  "继续" to conversations manually checked in this session.
+- **Auto-resume** — when enabled, resume checked chats after confirming quota
+  availability, ownership and the latest usage-limit failure.
 - **Usage-limited chats** — Overview shows unresolved interruptions first.
   Settings → Automatically select usage-limited chats defaults to on. Existing
   saved selections remain manual. Deselecting a row or a section opts out for
   that failed turn across refreshes and restarts. A new interruption may be
   selected again. Turning the preference off removes only automatic checks.
-  Continue Now uses the checked rows. Until the recovery checks in #9 land,
-  automatic submission excludes derived checks and restored selections.
+  Continue Now also accepts manually checked idle chats. Automatic checks
+  apply only to the specific failed turn shown.
 - **Browse all conversations** — every project and its conversations are listed
   (grouped by project, archived and sub-agent threads filtered out). Check any
-  conversation, even one that isn't paused yet, to have it resumed too.
+  conversation, even one that isn't paused yet, to include future usage-limit interruptions. Completed and active conversations are never automatically continued.
 - **Double-click to jump** — opens the conversation in Codex via its deep link.
 - **Usage history timeline** — each 5h window reset is recorded automatically,
   so you can see the exact time usage recovers every day.
@@ -61,14 +61,44 @@ several agents/projects at once, that's a lot of babysitting.
 
 ### How auto-resume works
 
-Two channels, most reliable first:
+Automatic recovery requires a selected conversation whose **latest** turn failed with
+`usageLimitExceeded`. Selection and interruption-scoped recovery outcomes survive relaunch.
+Every dispatch rechecks account ownership, local metadata, the current protocol turn,
+all reported quota constraints, and the global switch. A reset timestamp alone never
+permits submission. Startup, wake and reconnect use the same reconciliation path.
 
-1. **Local app-server (preferred)** — talks to Codex's bundled local
-   app-server (`remote_control` or a spawned private instance) and starts a new
-   turn with your command. No accessibility permissions needed.
-2. **GUI fallback** — if the desktop app holds the current conversation, it
-   deep-links into Codex, focuses the input box, pastes your command and sends
-   it with **⌘Enter** (requires **Accessibility** permission).
+The local app-server is the submission channel. Current CLIs expose an existing desktop
+control socket through `app-server proxy`; a private instance is used when desktop control
+is unavailable. Stored permissions and working directories are not overridden. The Log
+reports waiting, preflight, confirmed acceptance, retry, failure and uncertain outcomes.
+Acceptance means a new turn was acknowledged, not that its task completed successfully.
+
+A request with an unknown outcome is **not automatically retried**, including after a
+restart. Inspect the original conversation before continuing manually in the desktop app.
+There is no documented atomic compare-and-start operation or idempotency key in the
+inspected protocol, so concurrent external activity cannot provide an exactly-once guarantee.
+
+Safe targeting requires account ownership (`creator_account_id` in state metadata and
+`workspaceRouting.chatgptAccountId` in `account/read`), signed-in user ownership
+(`creator_user_id` / `userId`), the latest rollout turn, and the
+protocol's `canAcceptDirectInput` capability. Missing metadata or incompatible schemas defer
+recovery rather than guessing, including a user change within the same workspace. Existing
+interruption journal keys are retained so upgrading does not replay accepted work. A private server may reject a thread owned by the desktop. Private turns that request
+permission can remain pending; this app reports the request and never grants approval.
+Live approval routing back to the desktop has not been verified.
+GUI typing is disabled because the existing coordinate-based fallback cannot verify the
+conversation, active turn or user draft. Accessibility permission alone does not make it safe.
+
+`Continue Now` also checks quota and thread identity, and may explicitly continue other idle
+selected conversations. `--query` never dispatches. `--continue <thread_id>` targets only that
+conversation without changing selection; when using a private server it stays running until
+the accepted turn ends so that exiting does not kill the resumed task.
+
+Compatibility investigation used desktop 26.1209.22210 (`ChatGPT.app`, bundle
+`com.openai.codex`) and bundled CLI 0.177.1. That CLI marks the old `remote_control` feature
+as removed, and the legacy control socket was absent locally. Enabling the legacy setting
+or restarting the desktop app is not assumed to restore it. Live message delivery was not
+used for testing; synthetic SQLite, quota and protocol fixtures validate the recovery path.
 
 ## Requirements
 
@@ -96,13 +126,11 @@ swift build -c release
 
 Then click the menu-bar icon to open the panel. Optionally:
 
-- Give **CodexReset** Accessibility permission (System Settings →
-  Privacy & Security → Accessibility) so the GUI fallback channel can type into
-  Codex. The panel shows a live "Accessibility" status so you know when it's
-  granted.
-- Enable **remote_control** (toggle in the panel, then restart the Codex app)
-  to use the official local protocol channel — no accessibility permission
-  needed, and it survives re-signing.
+- The panel retains the existing Accessibility status and settings shortcut.
+  Permission alone does not enable GUI submission; exact targeting must also be verified.
+- The legacy **remote_control** setting applies only to compatible older desktop versions.
+  Current CLIs may mark that feature removed; see compatibility notes above.
+  Recovery never enables desktop control or restarts Codex automatically.
 
 ### CLI only
 
@@ -144,3 +172,16 @@ the normal way within your plan.
 ## License
 
 [MIT](LICENSE) © 2026 BOYSO
+### Recovery regression tests
+
+```bash
+swift test
+swift build -c release
+mkdir -p /tmp/recovery-preview
+INSTALL_DIR=/tmp/recovery-preview ./make_app.sh
+```
+
+Create the packaging destination first: the existing script falls back to
+`~/Applications` when the requested directory does not exist or is not writable.
+The regression suite uses temporary synthetic databases and isolated preferences; it
+does not resume installed conversations or require a real quota reset.

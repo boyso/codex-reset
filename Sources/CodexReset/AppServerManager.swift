@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 
 /// 管理 app-server 连接：
 /// 1. 优先连接桌面 Codex app 的 remote-control socket（同一实例，可无缝继续桌面持有的线程）
@@ -12,9 +13,8 @@ final class AppServerManager {
 
     let codexHome: String
     private var ownProcess: Process?
+    private var ownPort: UInt16?
     private(set) var mode: Mode = .none
-    /// 最近一次 spawn 的错误输出（stderr）
-    private var lastSpawnError: String?
 
     init(codexHome: String) {
         self.codexHome = codexHome
@@ -32,7 +32,7 @@ final class AppServerManager {
     /// 尝试连接桌面 app 的控制 socket（Path A）
     func connectToDesktopControl() throws -> AppServerClient? {
         guard controlSocketExists() else { return nil }
-        let ws = WebSocketClient(transport: .unix(path: controlSocketPath))
+        let ws = ControlProxyTransport(binary: Self.codexBinaryPath(), socketPath: controlSocketPath, codexHome: codexHome)
         let client = AppServerClient(ws: ws)
         do {
             try client.connect()
@@ -44,7 +44,16 @@ final class AppServerManager {
     }
 
     /// 自起一个独立 app-server 实例（Path 备用 / 只读查询）
+    func reconnectOwnServer() throws -> AppServerClient? {
+        guard let process = ownProcess, process.isRunning, let port = ownPort else { return nil }
+        let connection = AppServerClient(ws: WebSocketClient(transport: .tcp(host: "127.0.0.1", port: port)))
+        try connection.connect()
+        mode = .ownServer
+        return connection
+    }
+
     func startOwnServer() throws -> AppServerClient {
+        if let existing = try reconnectOwnServer() { return existing }
         let port = try Self.freePort()
         let binary = Self.codexBinaryPath()
 
@@ -57,21 +66,10 @@ final class AppServerManager {
         env["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         proc.environment = env
         proc.standardOutput = FileHandle.nullDevice
-        // 捕获 stderr 便于排查（EOF 时必须移除 handler，避免空转）
-        let errPipe = Pipe()
-        proc.standardError = errPipe
-        errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            if let s = String(data: data, encoding: .utf8) {
-                self?.lastSpawnError = (self?.lastSpawnError ?? "") + s
-            }
-        }
+        proc.standardError = FileHandle.nullDevice
         try proc.run()
         ownProcess = proc
+        ownPort = port
 
         // 等待 /readyz
         let deadline = Date().addingTimeInterval(20)
@@ -81,13 +79,16 @@ final class AppServerManager {
             Thread.sleep(forTimeInterval: 0.3)
         }
         if !ready {
-            proc.terminate()
-            throw WebSocketClient.Error.connectionFailed("独立 app-server 启动超时: \(lastSpawnError ?? "无输出")")
+            stopOwnServer()
+            throw WebSocketClient.Error.connectionFailed("Private app-server startup timed out")
         }
 
         let ws = WebSocketClient(transport: .tcp(host: "127.0.0.1", port: port))
         let client = AppServerClient(ws: ws)
-        try client.connect()
+        do { try client.connect() } catch {
+            stopOwnServer()
+            throw error
+        }
         mode = .ownServer
         return client
     }
@@ -97,7 +98,10 @@ final class AppServerManager {
             proc.terminate()
         }
         ownProcess = nil
+        ownPort = nil
     }
+
+    deinit { stopOwnServer() }
 
     // MARK: - 辅助
 
@@ -147,8 +151,10 @@ final class AppServerManager {
     static func codexBinaryPath() -> String {
         // 优先使用真实的原生二进制，避免 node 包装器在 launchd 等最小环境下找不到 node
         let vendorBinary = "/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex"
-        let candidates = [
+        let candidates: [String?] = [
             ProcessInfo.processInfo.environment["CODEX_CLI_PATH"],
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.codex")?.appendingPathComponent("Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex").path(percentEncoded: false),
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
             vendorBinary,
             "/usr/local/bin/codex",
             "/opt/homebrew/bin/codex",
