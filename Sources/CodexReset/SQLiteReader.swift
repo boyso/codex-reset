@@ -26,15 +26,24 @@ final class SQLiteReader {
     private var threadHistoryPath: String { codexHome + "/thread_history_1.sqlite" }
     private var stateDbPath: String { codexHome + "/state_5.sqlite" }
 
+    // Use the same ordering rule when listing and immediately before sending.
+    // A tied or unknown ordinal cannot identify the latest turn safely.
+    private static let uniqueLatestTurn = """
+        typeof(t.rollout_ordinal) = 'integer'
+              AND t.rollout_ordinal >= 0 AND NOT EXISTS (
+                SELECT 1 FROM thread_turns newer WHERE newer.thread_id = t.thread_id
+                AND newer.rowid != t.rowid
+                AND (typeof(newer.rollout_ordinal) != 'integer' OR newer.rollout_ordinal >= t.rollout_ordinal)
+              )
+        """
+
     /// Only the latest rollout turn may establish an unresolved interruption.
     /// Turn identifiers are opaque; rollout order, not lexical UUID order, is authoritative.
     func usageLimitedThreads(limit: Int = 1000) -> [PausedThread] {
         guard let rows = queryRows(path: threadHistoryPath, sql: """
             SELECT t.thread_id, t.turn_id, t.error_json, t.started_at
             FROM thread_turns t
-            WHERE t.rollout_ordinal = (
-                SELECT MAX(latest.rollout_ordinal) FROM thread_turns latest WHERE latest.thread_id = t.thread_id
-            ) AND t.status = 'failed'
+            WHERE \(Self.uniqueLatestTurn) AND t.status = 'failed'
             ORDER BY t.started_at DESC LIMIT ?
             """, args: [limit]) else { return [] }
         return rows.compactMap { pausedThread(from: $0) }
@@ -64,8 +73,8 @@ final class SQLiteReader {
               let source = state[2] as? String, !source.contains("subagent"),
               state[3] as? String == "openai", state[4] as? String == accountId, state[5] == nil, state[6] as? String == userId,
               let turn = queryRow(path: threadHistoryPath, sql: """
-                SELECT turn_id, status, error_json FROM thread_turns WHERE thread_id = ?
-                ORDER BY rollout_ordinal DESC LIMIT 1
+                SELECT turn_id, status, error_json FROM thread_turns t
+                WHERE t.thread_id = ? AND \(Self.uniqueLatestTurn)
                 """, args: [threadId]), let turnId = turn[0] as? String,
               let status = turn[1] as? String else { return nil }
         let error = (turn[2] as? String)?.data(using: .utf8)

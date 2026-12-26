@@ -359,3 +359,22 @@ final class RecoveryIntegrationTests: XCTestCase {
     }
 
 }
+
+extension RecoveryIntegrationTests {
+    func testConflictingTurnDuringPreflightBlocksRecovery() async throws {
+        let app = model()
+        app.selectedThreadIds = ["one"]
+        let rpc = MockRecoveryRPC()
+        let database = try XCTUnwrap(store)
+        rpc.onCall = { method in
+            if method == "thread/resume" {
+                do {
+                    try database.execute("INSERT INTO thread_turns VALUES ('one','conflict',1,'completed',NULL,200)", history: true)
+                } catch { XCTFail("Could not insert conflicting turn: \(error)") }
+            }
+        }
+        await app.reconcileRecovery(using: rpc)
+        XCTAssertTrue(rpc.calls.contains { $0.0 == "thread/resume" })
+        XCTAssertTrue(rpc.starts.isEmpty)
+    }
+}
